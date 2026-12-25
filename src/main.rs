@@ -9,7 +9,7 @@ use std::process::ExitCode;
 #[derive(Parser)]
 #[command(
     name = "msiflash",
-    about = "Clean-room firmware tool for the MSI MPG 272UX OLED (read-only by default; writes gated)",
+    about = "Firmware tool for the MSI MPG 272UX OLED monitor",
     version
 )]
 struct Cli {

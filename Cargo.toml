@@ -2,8 +2,9 @@
 name = "msiflash"
 version = "0.1.0"
 edition = "2021"
-description = "Clean-room Linux firmware tool for the MSI MPG 272UX OLED (RTD2739 scaler, VL817/VL103R Share-SPI, NUC1261 MCU)"
-license = "MIT"
+authors = ["Joseph Woodruff <sectoidman@a7m2.me>"]
+description = "Linux firmware tool for the MSI MPG 272UX OLED (RTD2739 scaler, VL817/VL103R Share-SPI, NUC1261 MCU)"
+license = "GPL-3.0-or-later"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

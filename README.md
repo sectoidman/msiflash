@@ -1,41 +1,41 @@
 # msiflash
 
 Clean-room Linux firmware tool for the **MSI MPG 272UX OLED** monitor.
-Single static Rust binary, read-only by default, every write path gated.
+Single static Rust binary.
 
-Implemented **solely** from the reverse-engineering team's sanitized handoff
+Implemented using clean-room methods, with the data provided
 in `docs/` (HANDOFF.md, the three in-scope protocol guides, and
 test-vectors.json). No vendor packages, extracted binaries, dumps, or
-proprietary implementation artifacts were consulted or imported. Details
-marked OPEN in the spec are refused, never guessed.
+proprietary implementation artifacts were consulted or imported.
 
 ## Subsystems
 
 | Subsystem | Commands | Notes |
 |---|---|---|
-| RTD2739 scaler (8 MiB GD25Q64C, dual-slot A/B) | `scaler backup`, `scaler inspect`, `scaler flash` | Full §8-validated backup; gated inactive-slot A/B update per spec §11 |
-| VL817 + VL103R Share-SPI (256 KiB) | `hub backup`, `hub info`, `hub check-image`, `hub flash` | Full 256 KiB backup + gated VL103R primary-slot update (`0x20000–0x27FFF` only). VL817 hub (`0x00000–0x1FFFF`), Copy B fallback (`0x28000–0x2FFFF`), chip erase (`0xC7`), and soft replug (`0xF6`) are hard-blocked. |
-| NUC1261SE4AE control/ALED/UART MCU | `mcu info`, `mcu ldrom-info`, `mcu flash` | APROM-only updates; LDROM and CONFIG0/CONFIG1 are never modified |
+| RTD2739 scaler (8 MiB GD25Q64C, dual-slot A/B) | `scaler backup`, `scaler inspect`, `scaler flash` | Full validated backup; flashing tool; inspect tool with multiple modes |
+| VL817 + VL103R Share-SPI (256 KiB) | `hub backup`, `hub info`, `hub check-image`, `hub flash` | Full 256 KiB backup + VL103R primary-slot update (`0x20000–0x27FFF` only). VL817 hub (`0x00000–0x1FFFF`), Copy B fallback (`0x28000–0x2FFFF`), chip erase (`0xC7`), and soft replug (`0xF6`) are not touched. |
+| NUC1261SE4AE control/ALED/UART MCU | `mcu info`, `mcu ldrom-info`, `mcu flash` | APROM-only updates; LDROM and CONFIG0/CONFIG1 are not touched. |
 
-Out of scope (per handoff): Mystic Light RGB (upstream OpenRGB), ordinary
-OSD/DDC-CI controls (ddcutil), back-panel joystick MCU.
-
-## Build
+## Build & Install
 
 ```sh
-cargo test                                    # offline spec-vector + engine tests
-cargo run --example ui_preview                # offline UI preview (not built into release binary)
-RUSTFLAGS="-C target-feature=+crt-static" \
-  cargo build --release --target x86_64-unknown-linux-gnu
-# binary: target/x86_64-unknown-linux-gnu/release/msiflash (statically linked)
+make                                          # static release binary (target/x86_64-unknown-linux-gnu/release/msiflash)
+make test                                     # offline spec-vector + engine tests + clippy
+make preview                                  # offline UI preview
+sudo make install                             # installs /usr/local/bin/msiflash + /etc/udev/rules.d/72-msi-mpg272ux.rules
+sudo make uninstall
 ```
+
+Packagers can override `PREFIX=/usr UDEVDIR=/usr/lib/udev/rules.d DESTDIR=<stage>` (udev reload is skipped when `DESTDIR` is set). On Arch, a `PKGBUILD` is also provided (`makepkg -si`, which installs `/usr/bin/msiflash` and `/usr/lib/udev/rules.d/72-msi-mpg272ux.rules` with pacman's udev reload hook).
 
 Dependencies: `nusb` (pure-Rust USB control transfers), `clap`, `sha2`, `crc`,
 `serde_json`, `libc`, `indicatif`, `console`. The hidraw transport is
-hand-rolled over libc (open/poll/read/write + sysfs enumeration) for exact spec
-timeout semantics.
+hand-rolled using libc (open/poll/read/write + sysfs enumeration) to match the documented
+timeout semantics exactly.
 
 ## Unprivileged access (udev)
+
+`sudo make install` installs `udev/72-msi-mpg272ux.rules` automatically, or install it standalone:
 
 ```sh
 sudo cp udev/72-msi-mpg272ux.rules /etc/udev/rules.d/
@@ -116,27 +116,28 @@ the monitor. Run long scaler backups/flashes under `systemd-inhibit
   and both VL817 hub and Copy B fallback have 0 byte differences (followed by
   a full AC power cycle so VL103R reloads from `0x20000`).
 
-## Bring-up status (handoff §4 stages)
-
-1. **Offline unit tests** — implemented and passing (`cargo test`): every
-   computable vector in `docs/test-vectors.json` (CRC-8, CRC-16/USB, DDC/CI
-   checksum, bank-0 A/B table, CA replies, 5-report `0x70` headers, SPI
-   address encoding, LDROM framing/checksums, APROM query parsing), plus
-   framing edge cases, NACK/timeout/malformed injection, whitelist refusal
-   proofs, backup-mode no-write proof, address guards, and gated write
-   flows against a scripted mock HID. Vectors that require the live flash
-   contents (e.g. the 32 KiB PD image CRCs `0x6446`/`0x3211`) are checked at
-   runtime against the real device, not offline.
-2. **Read-only hardware verification** — implemented (`scaler backup`,
-   `hub backup`, `mcu info` / `mcu ldrom-info`); pending operator-confirmed
-   live runs on the target.
-3. **Gated writes** — implemented (`scaler flash`, `hub flash`, `mcu flash`); pending
-   operator-confirmed live runs. The handoff records these sequences as
-   live-confirmed by the RE team; this implementation has not yet been
-   exercised on hardware.
-
 Live runs that enter ISP change runtime controller state even when read-only
 (`scaler inspect` uses a non-intrusive live query by default; `scaler inspect --isp`
 reads 146 B in ISP and may briefly reset the screen, while `scaler backup`
-holds ISP mode for ~18 min); run ISP operations deliberately, on a clean
-power-cycled target, and power-cycle after long ISP sessions per spec §13.
+holds ISP mode for ~18 min). It is recommended to run ISP operations on a clean
+power-cycled target, and power-cycle after long ISP sessions.
+
+## Development & AI Disclosure
+
+- **Author & Maintainer**: Joseph Woodruff `<sectoidman@a7m2.me>`
+- **Clean-room implementation**: developed with AI assistance (**Qwen4-Max**
+  and **Gemini Neon**) strictly from the sanitized protocol specifications and
+  test vectors in `docs/`, with no vendor binaries, dumps, or reverse-engineered
+  code exposed to the implementation agents.
+- **Protocol documentation**: AI models were also extensively used by the
+  reverse-engineering team during protocol analysis and documentation to
+  produce `docs/`.
+- **Review & verification**: the maintainer directs architecture, safety gates,
+  code review, and hardware testing on the target monitor.
+
+## License
+
+Copyright © 2026 Joseph Woodruff `<sectoidman@a7m2.me>`.
+
+Licensed under the **GNU General Public License v3.0 or later**
+(`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full text.
