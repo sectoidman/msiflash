@@ -14,7 +14,7 @@ marked OPEN in the spec are refused, never guessed.
 | Subsystem | Commands | Notes |
 |---|---|---|
 | RTD2739 scaler (8 MiB GD25Q64C, dual-slot A/B) | `scaler backup`, `scaler inspect`, `scaler flash` | Full §8-validated backup; gated inactive-slot A/B update per spec §11 |
-| VL817 + VL103R Share-SPI (256 KiB) | `hub backup`, `hub info`, `hub check-image` | **Read-only.** VL103R PD updates are delegated to **fwupd** (VIA Labs plugin); this tool provides the verified backup and image pre-validation that must precede any fwupd write. The VL817 hub region `0x00000–0x1FFFF` is never written. |
+| VL817 + VL103R Share-SPI (256 KiB) | `hub backup`, `hub info`, `hub check-image`, `hub flash` | Full 256 KiB backup + gated VL103R primary-slot update (`0x20000–0x27FFF` only). VL817 hub (`0x00000–0x1FFFF`), Copy B fallback (`0x28000–0x2FFFF`), chip erase (`0xC7`), and soft replug (`0xF6`) are hard-blocked. |
 | NUC1261SE4AE control/ALED/UART MCU | `mcu info`, `mcu ldrom-info`, `mcu flash` | APROM-only updates; LDROM and CONFIG0/CONFIG1 are never modified |
 
 Out of scope (per handoff): Mystic Light RGB (upstream OpenRGB), ordinary
@@ -24,6 +24,7 @@ OSD/DDC-CI controls (ddcutil), back-panel joystick MCU.
 
 ```sh
 cargo test                                    # offline spec-vector + engine tests
+cargo run --example ui_preview                # offline UI preview (not built into release binary)
 RUSTFLAGS="-C target-feature=+crt-static" \
   cargo build --release --target x86_64-unknown-linux-gnu
 # binary: target/x86_64-unknown-linux-gnu/release/msiflash (statically linked)
@@ -50,18 +51,22 @@ topology (`1462:3FA4` on `2109:2817` Port 4) before any Share-SPI access.
 ## Usage
 
 ```sh
-systemd-inhibit --what=sleep:idle msiflash scaler backup scaler.bin
-                                      # 8 MiB dump + scaler.bin.json + scaler.bin.edid (~18 min)
-msiflash scaler inspect               # live CA query, bank-0 A/B table, slot flags (enters ISP; may briefly reset display)
-systemd-inhibit --what=sleep:idle msiflash scaler flash FW.021.bin --backup scaler.bin
-                                      # gated: type FLASH at the prompt (or --yes); ~11-12 min
+systemd-inhibit --what=sleep:idle msiflash scaler backup [scaler.bin]
+                                      # 8 MiB dump + .json + .edid (default: scaler_backup_<UTC>.bin; ~18 min)
+msiflash scaler inspect               # live running FW & dual-slot status (non-intrusive; no screen reset)
+msiflash scaler inspect --isp         # also enter ISP to read bank-0 table, flags & both Slot A/B FW (briefly resets screen)
+systemd-inhibit --what=sleep:idle msiflash scaler flash FW.021.bin
+                                      # gated: auto-saves verified 8 MiB backup first (~30 min), or pass --backup <existing> (~11-12 min)
 
-msiflash hub backup hub.bin           # 256 KiB dump + hub.bin.json sidecar
-msiflash hub info                     # chip ID, RDSR, headers, PD versions/CRCs
-msiflash hub check-image pd_0721.bin  # offline VL103R image validation for fwupd
+msiflash hub backup [hub.bin]         # full 256 KiB Share-SPI dump (default: vl103r_backup_<UTC>.bin)
+msiflash hub info                     # chip ID, RDSR, headers, primary (0x20000) & fallback (0x28000) PD versions
+msiflash hub check-image pd_0721.bin  # offline validation (32 KiB PD slot, MSI 256 KiB image, or hub backup)
+msiflash hub flash pd_0721.bin        # gated: auto-saves verified 256 KiB backup, flashes primary PD only; AC cycle after
+msiflash hub flash hub.bin --backup hub.bin
+                                      # roll back primary PD from a pre-update backup (or reuse existing backup)
 
 msiflash mcu info                     # APROM/LDROM versions, checksum, PDID
-msiflash mcu ldrom-info               # read-only LDROM round-trip (reboots MCU, no flash writes)
+msiflash mcu ldrom-info               # read-only LDROM round-trip (type BOOT or --yes; reboots MCU, no flash writes)
 msiflash mcu flash MPG272URX_UART_ALED_M22_V6_1.bin
                                       # also auto-recovers if already in LDROM (0416:3f00)
 ```
@@ -78,14 +83,19 @@ the monitor. Run long scaler backups/flashes under `systemd-inhibit
 ### Write gates
 
 - **scaler flash**: explicit operator confirmation for the exact image;
-  verified 8 MiB backup + baseline EDID (hash-checked sidecar); live `CA 02` /
-  `CA 04` must match the inactive slot in bank 0's partition table; hard
-  address blocklists (bank 0, active slot, banks 123/125/127); descending
-  56-bank erase/program with hardware range CRC **and** full 64 KiB
-  byte-for-byte read-back per bank; 5-byte flag commit only after all banks
-  pass; `#WP` and status-register save/restore on success **and** error
-  paths; post-reset boot-switch and EDID verification. No automatic retries
-  on erase/program.
+  offline `+0x00F800` payload header check (`MPG272UX OLED`,
+  `SDC QMC265AA01-D01`, optional model index `0xAF`); verified 8 MiB backup +
+  baseline EDID (hash-checked sidecar); live `CA 02` / `CA 04` must match the
+  inactive slot in bank 0's partition table; hard address blocklists (bank 0,
+  active slot, banks 123/125/127); descending 56-bank erase/program with
+  hardware range CRC **and** full 64 KiB byte-for-byte read-back per bank;
+  5-byte flag commit only after all banks pass; `#WP` and status-register
+  save/restore on success **and** error paths; post-reset boot-switch, running
+  FW, and EDID verification. No automatic retries on erase/program. Even though
+  A/B dual-slot protects against a mid-flash power loss, `scaler flash` requires
+  a verified 8 MiB `--backup` once per monitor (reusable across future updates)
+  to preserve unarchived factory firmware, unit-specific bank-0/NVRAM/EDID
+  data, and a full external-programmer rollback image per spec §11.
 - **mcu flash**: offline image validation (size ≤ 129,024 B, Cortex-M0
   SP/Reset vectors, `"Inde"`+`0xAF` model marker, `1462:3FA4` descriptor);
   PDID `0x01205206` in both APROM and LDROM; CONFIG0 LDROM-boot + data-flash
@@ -93,11 +103,18 @@ the monitor. Run long scaler backups/flashes under `systemd-inhibit
   device-reported sum16 cross-check; post-boot version/checksum/PDID and
   scaler-bridge verification. **One-way**: LDROM cannot read back APROM —
   archive the previous version's bin before upgrading.
-- **hub**: no write path exists in this tool. Use fwupd for VL103R updates,
-  after `hub backup` (both hub copies and both PD copies verified) and
-  `hub check-image`. Never erase `0x00000–0x1FFFF`; a valid fallback at
-  `0x28000–0x2FFFF` must be confirmed first. After a PD update, perform a
-  full AC power cycle (hub soft replug does not reset the VL103R).
+- **hub flash**: explicit operator confirmation (`FLASH` or `--yes`);
+  verified 256 KiB Share-SPI backup (hash-checked validated sidecar);
+  xHCI peer-symlink topology + VL817 chip ID (`0x38`/`0x35`) + GD25Q20C JEDEC
+  (`C8 40`); live Copy B fallback (`0x28000–0x2FFFF`) CRC-16 + board-tag
+  verification before any erase; hard transport fence restricting all erases
+  and writes strictly to `0x20000–0x27FFF` (VL817 hub `0x00000–0x1FFFF`,
+  fallback `0x28000–0x2FFFF`, chip erase `0xC7`, and soft replug `0xF6` are
+  unaddressable/absent); 4 KiB sector erase + all-`0xFF` read-back; 64 B chunk
+  programming with chunks `1..511` first and chunk `0` last + per-chunk
+  read-back; full post-write byte verification confirming primary PD matches
+  and both VL817 hub and Copy B fallback have 0 byte differences (followed by
+  a full AC power cycle so VL103R reloads from `0x20000`).
 
 ## Bring-up status (handoff §4 stages)
 
@@ -113,12 +130,13 @@ the monitor. Run long scaler backups/flashes under `systemd-inhibit
 2. **Read-only hardware verification** — implemented (`scaler backup`,
    `hub backup`, `mcu info` / `mcu ldrom-info`); pending operator-confirmed
    live runs on the target.
-3. **Gated writes** — implemented (`scaler flash`, `mcu flash`); pending
+3. **Gated writes** — implemented (`scaler flash`, `hub flash`, `mcu flash`); pending
    operator-confirmed live runs. The handoff records these sequences as
    live-confirmed by the RE team; this implementation has not yet been
    exercised on hardware.
 
-Live runs change runtime controller state even when read-only (`scaler inspect`
-and `scaler backup` briefly halt the RTD2739 scaler MCU in ISP mode, which may
-cause the monitor to briefly blank or reset); run them deliberately, on a clean
-power-cycled target, and power-cycle after ISP sessions per spec §13.
+Live runs that enter ISP change runtime controller state even when read-only
+(`scaler inspect` uses a non-intrusive live query by default; `scaler inspect --isp`
+reads 146 B in ISP and may briefly reset the screen, while `scaler backup`
+holds ISP mode for ~18 min); run ISP operations deliberately, on a clean
+power-cycled target, and power-cycle after long ISP sessions per spec §13.

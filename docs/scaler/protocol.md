@@ -115,12 +115,33 @@ A writer should parse both records from a verified backup and require the live
 `CA 02` / `CA 04` query (§4.1) to agree with the inactive slot entry before
 allowing any erase or write.
 
-### 2.3 Current version example
+### 2.3 Fixed per-slot identity header at `+0x00F800` (CONFIRMED LIVE)
 
-- Running target: `FW.010 20250103` at `0x13E844`.
-- Public package: `FW.021 20250919` at `0x126454`.
+Every 56-bank scaler slot stores a fixed-offset, `0xFF`-delimited identity
+record at **slot-relative offset `+0x00F800`** inside bank 0 of the slot:
 
-Treat these as layout examples, not constants for other units or versions.
+- Physical flash address for a slot starting at `start_bank`:
+  `((start_bank as u32) << 16) + 0xF800` (Slot A: `0x02F800`; Slot B:
+  `0x3AF800`).
+- Offline 56-bank update image offset: `0x00F800`.
+
+Reading 48 bytes at `(start_bank << 16) + 0xF800` identifies both active and
+inactive slots (and offline `.bin` payloads) without scanning the full 3.5 MiB
+slot. Splitting the record on `0xFF` yields:
+
+| Field index | Content | Slot A (`FW.010` at `0x02F800`) | Slot B (`FW.021` at `0x3AF800`) |
+|---:|---|---|---|
+| `0` | 3-byte ASCII firmware version digits (`+0x00..+0x02`) | `"010"` (`FW.010`) | `"021"` (`FW.021`) |
+| `1` | 1-byte format/series tag (`+0x04`) | `0x02` | `0x02` |
+| `2` | ASCII model name | `"MPG272UX OLED"` | `"MPG272UX OLED"` |
+| `3` | ASCII panel name | `"SDC QMC265AA01-D01"` | `"SDC QMC265AA01-D01"` |
+| `4` | Optional 1-byte model index (present in newer builds) | empty (`0xFF`) | `0xAF` |
+
+By contrast, the full OSD menu banner strings (`"FW.010 20250103"` at slot-rel
+`0x11E844` / physical `0x13E844`, `"FW.021 20250919"` at slot-rel `0x126454`)
+move between builds as code size changes; always use `+0x00F800` for fixed
+per-slot version parsing and pre-flash image model validation. If a slot is
+blank (`0xFF`), all 48 bytes read back `0xFF`.
 
 ## 3. HID transport
 
@@ -241,7 +262,36 @@ confirmed inactive Slot B (`start_bank=58`, `fw_code_size=56`,
 `user_flag_addr=0x01F304`), matching bank 0's partition table exactly, while
 leaving the display in normal mode with unchanged EDID.
 
-### 4.2 Legacy backup-mode control setup (CONFIRMED for read-only backup)
+### 4.2 Zero-ISP running version queries (`1462:3FA4`, Report ID `0x01`, CONFIRMED LIVE)
+
+To read the currently running scaler firmware version **without** entering ISP
+mode (zero MCU halt, zero `0x6E`/`0x6A` wake, zero display blanking), send a
+64-byte HID output report on `1462:3FA4` Interface 0 using **Report ID `0x01`**
+(ASCII GET command terminated by `0x0D`, zero-padded to 64 bytes):
+
+```text
+OUT: [0x01] [ASCII command] [0x0D] [0x00 ...]  (64 bytes)
+IN:  [0x01] [ASCII reply]   [0x0D or 0x00 ...] (64 bytes)
+```
+
+Live-confirmed read-only queries on `FW.021` (EDID unchanged, zero blanking):
+
+| OUT command (`+ 0x0D`) | Live IN reply prefix | Meaning |
+|---|---|---|
+| `58001<0` | `5b001<0021\r` | Running scaler FW version (`"021"` -> `FW.021`) |
+| `5800140` | `5b0014000\xaf\r` | Monitor model index byte (`0xAF` = MPG 272UX / 272URX OLED) |
+| `5800150` | `5b00150V21\r` | Controller / board revision string (`"V21"`) |
+| `58001?0` | `5b001?0\x12SDC QMC265AA01-D01` | 1-byte length prefix (`0x12` = 18) + panel model string (zero-padded, no `\r`) |
+
+Notes on `0x6A`/`0x6B` debug-mode alternatives:
+- `CA 09` (read 11 bytes on `0x6B`) returns only internal boot-table metadata
+  (`CA 09 01 01 02 FF FF FF FF 00 FF`), **not** MSI's firmware version string.
+- `C9 02` is not implemented on this firmware.
+- Use Report ID `0x01` `58001<0\r` for zero-ISP running version readout, and
+  combine it with §4.1 (`CA 02`/`CA 04`) when a non-ISP status summary is
+  desired.
+
+### 4.3 Legacy backup-mode control setup (CONFIRMED for read-only backup)
 
 The completed 8 MiB read-only backup used `0x6E`/`0x6F` directly with
 `[05 00]`, `[CA 00]`, `[CA 1E 00]`, `[CA]`, followed by `[CA 02]`/`[CA]` (5-byte

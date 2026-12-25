@@ -25,6 +25,11 @@ pub const FLASH_SIZE: u32 = 0x800000;
 pub const BANK_SIZE: u32 = 0x10000;
 pub const TABLE_A_OFFSET: usize = 0x00A62C;
 pub const TABLE_B_OFFSET: usize = 0x00A640;
+pub const SLOT_IDENTITY_OFFSET: u32 = 0x00F800;
+pub const SLOT_IDENTITY_LEN: usize = 48;
+pub const EXPECTED_MODEL: &str = "MPG272UX OLED";
+pub const EXPECTED_PANEL: &str = "SDC QMC265AA01-D01";
+pub const EXPECTED_MODEL_INDEX: u8 = 0xAF;
 pub const JEDEC_GD25Q64C: [u8; 3] = [0xC8, 0x40, 0x17];
 pub const COMMIT_FLAG: [u8; 5] = [0xAA, 0xFF, 0xAA, 0xFF, 0xFF];
 
@@ -276,6 +281,204 @@ pub fn decode_ca04(r: &[u8]) -> io::Result<u32> {
 }
 
 // ---------------------------------------------------------------------------
+// Per-slot +0x00F800 identity header (§2.3) & zero-ISP RID 0x01 queries (§4.2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlotIdentity {
+    pub fw_version: String,
+    pub tag: u8,
+    pub model: String,
+    pub panel: String,
+    pub model_index: Option<u8>,
+}
+
+pub fn slot_identity_addr(start_bank: u16) -> u32 {
+    ((start_bank as u32) << 16) + SLOT_IDENTITY_OFFSET
+}
+
+/// Parse the fixed `+0x00F800` 0xFF-delimited slot identity record (§2.3).
+/// Returns `Ok(None)` when the slot header is completely blank (all 0xFF).
+pub fn parse_slot_identity(raw: &[u8]) -> io::Result<Option<SlotIdentity>> {
+    if raw.is_empty() {
+        return Err(err("slot identity slice is empty"));
+    }
+    if raw.iter().all(|&b| b == 0xFF) {
+        return Ok(None);
+    }
+    let fields: Vec<&[u8]> = raw.split(|&b| b == 0xFF).collect();
+    if fields.len() < 4
+        || fields[0].len() != 3
+        || fields[1].len() != 1
+        || fields[2].is_empty()
+        || fields[3].is_empty()
+    {
+        return Err(err("malformed +0x00F800 slot identity header"));
+    }
+    let fw_version = std::str::from_utf8(fields[0])
+        .map_err(|_| err("non-UTF8 firmware version in +0x00F800 header"))?
+        .to_string();
+    if !fw_version.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(err("invalid firmware version digits in +0x00F800 header"));
+    }
+    let tag = fields[1][0];
+    let model = std::str::from_utf8(fields[2])
+        .map_err(|_| err("non-UTF8 model name in +0x00F800 header"))?
+        .to_string();
+    let panel = std::str::from_utf8(fields[3])
+        .map_err(|_| err("non-UTF8 panel name in +0x00F800 header"))?
+        .to_string();
+    let model_index = match fields.get(4).copied() {
+        Some([b]) => Some(*b),
+        Some([]) | None => None,
+        Some(_) => return Err(err("unexpected model_index length in +0x00F800 header")),
+    };
+    Ok(Some(SlotIdentity {
+        fw_version,
+        tag,
+        model,
+        panel,
+        model_index,
+    }))
+}
+
+/// Offline pre-flash validation of a 56-bank scaler update payload's `+0x00F800`
+/// identity header (§2.3).
+pub fn validate_scaler_image(image: &[u8]) -> io::Result<SlotIdentity> {
+    let start = SLOT_IDENTITY_OFFSET as usize;
+    let end = start + SLOT_IDENTITY_LEN;
+    if image.len() < end {
+        return Err(err("scaler image too short for +0x00F800 identity header"));
+    }
+    let id = parse_slot_identity(&image[start..end])?
+        .ok_or_else(|| err("scaler image +0x00F800 identity header is blank (0xFF)"))?;
+    if id.model != EXPECTED_MODEL {
+        return Err(err(format!(
+            "scaler image model {:?} != expected {:?}",
+            id.model, EXPECTED_MODEL
+        )));
+    }
+    if id.panel != EXPECTED_PANEL {
+        return Err(err(format!(
+            "scaler image panel {:?} != expected {:?}",
+            id.panel, EXPECTED_PANEL
+        )));
+    }
+    if let Some(idx) = id.model_index {
+        if idx != EXPECTED_MODEL_INDEX {
+            return Err(err(format!(
+                "scaler image model index {idx:#04x} != expected {EXPECTED_MODEL_INDEX:#04x}"
+            )));
+        }
+    }
+    Ok(id)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningInfo {
+    pub fw_version: String,
+    pub model_index: u8,
+    pub controller: String,
+    pub panel: String,
+}
+
+/// Encode a 64-byte Report ID `0x01` ASCII GET command (`[0x01] + cmd + 0x0D + zeros`).
+pub fn encode_rid01_get(cmd: &[u8]) -> io::Result<[u8; 64]> {
+    if cmd.is_empty() || cmd.len() > 62 {
+        return Err(err("RID 0x01 ASCII command length out of range"));
+    }
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x01;
+    pkt[1..1 + cmd.len()].copy_from_slice(cmd);
+    pkt[1 + cmd.len()] = 0x0D;
+    Ok(pkt)
+}
+
+fn decode_rid01_cr_reply(reply: &[u8], prefix: &[u8]) -> io::Result<Vec<u8>> {
+    if reply.len() < 1 + prefix.len() + 1
+        || reply[0] != 0x01
+        || &reply[1..1 + prefix.len()] != prefix
+    {
+        return Err(err("malformed RID 0x01 reply prefix"));
+    }
+    let rest = &reply[1 + prefix.len()..];
+    let end = rest
+        .iter()
+        .position(|&b| b == 0x0D)
+        .ok_or_else(|| err("RID 0x01 reply missing CR (0x0D) terminator"))?;
+    Ok(rest[..end].to_vec())
+}
+
+pub fn decode_rid01_fw_version(reply: &[u8]) -> io::Result<String> {
+    let b = decode_rid01_cr_reply(reply, b"5b001<0")?;
+    let s = std::str::from_utf8(&b).map_err(|_| err("non-UTF8 running FW version"))?;
+    if s.is_empty() {
+        return Err(err("empty running FW version"));
+    }
+    Ok(s.to_string())
+}
+
+pub fn decode_rid01_model_index(reply: &[u8]) -> io::Result<u8> {
+    let b = decode_rid01_cr_reply(reply, b"5b00140")?;
+    if b.len() != 3 || &b[..2] != b"00" {
+        return Err(err("unexpected model index reply payload"));
+    }
+    Ok(b[2])
+}
+
+pub fn decode_rid01_controller(reply: &[u8]) -> io::Result<String> {
+    let b = decode_rid01_cr_reply(reply, b"5b00150")?;
+    let s = std::str::from_utf8(&b).map_err(|_| err("non-UTF8 controller string"))?;
+    if s.is_empty() {
+        return Err(err("empty controller string"));
+    }
+    Ok(s.to_string())
+}
+
+pub fn decode_rid01_panel(reply: &[u8]) -> io::Result<String> {
+    let prefix = b"5b001?0";
+    if reply.len() < 1 + prefix.len() + 1
+        || reply[0] != 0x01
+        || &reply[1..1 + prefix.len()] != prefix
+    {
+        return Err(err("malformed panel reply prefix"));
+    }
+    let len = reply[1 + prefix.len()] as usize;
+    let start = 1 + prefix.len() + 1;
+    if len == 0 || start + len > reply.len() {
+        return Err(err("invalid length-prefixed panel string"));
+    }
+    std::str::from_utf8(&reply[start..start + len])
+        .map(|s| s.to_string())
+        .map_err(|_| err("non-UTF8 panel string"))
+}
+
+fn rid01_exchange(io: &mut dyn HidIo, cmd: &[u8]) -> io::Result<[u8; 64]> {
+    let req = encode_rid01_get(cmd)?;
+    io.write(&req)?;
+    let mut r = [0u8; 64];
+    let n = io.read(&mut r, HID_TIMEOUT)?;
+    if n != 64 {
+        return Err(err(format!("unexpected RID 0x01 response size {n}")));
+    }
+    Ok(r)
+}
+
+/// Zero-ISP running scaler identity queries on 1462:3FA4 IF0 Report ID `0x01` (§4.2).
+pub fn query_running_info(io: &mut dyn HidIo) -> io::Result<RunningInfo> {
+    let fw_version = decode_rid01_fw_version(&rid01_exchange(io, b"58001<0")?)?;
+    let model_index = decode_rid01_model_index(&rid01_exchange(io, b"5800140")?)?;
+    let controller = decode_rid01_controller(&rid01_exchange(io, b"5800150")?)?;
+    let panel = decode_rid01_panel(&rid01_exchange(io, b"58001?0")?)?;
+    Ok(RunningInfo {
+        fw_version,
+        model_index,
+        controller,
+        panel,
+    })
+}
+
+// ---------------------------------------------------------------------------
 // Write authorization
 // ---------------------------------------------------------------------------
 
@@ -465,7 +668,12 @@ impl<'a> Tunnel<'a> {
         let rec = encode_write(slave, payload)?;
         self.io.write(&rec)?;
         let ack = self.rx()?;
-        check_ack_slave(&ack, slave)
+        check_ack_slave(&ack, slave).map_err(|e| {
+            err(format!(
+                "{e} (slave {slave:#04x}, payload [{}])",
+                crate::util::hex(payload)
+            ))
+        })
     }
 
     /// Multi-record read from an odd (read) slave.
@@ -586,13 +794,25 @@ impl<'a> Tunnel<'a> {
 
     // Control channel (§4.1 / §4.2) -------------------------------------------
 
+    fn power_cycle_hint(e: io::Error) -> io::Error {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{e} — monitor control/ISP state may be stale from a prior interrupted session; power-cycle the monitor and retry"
+            ),
+        )
+    }
+
     pub fn control_wake(&mut self) -> io::Result<()> {
         let payload = ddcci_payload(0x6E, &[0x71, 0x81, 0xAA]);
-        self.write_payload(0x6E, &payload)?;
+        self.write_payload(0x6E, &payload)
+            .map_err(Self::power_cycle_hint)?;
         sleep(CTRL_DELAY);
-        self.write_payload(0x6A, &[0x23])?;
+        self.write_payload(0x6A, &[0x23])
+            .map_err(Self::power_cycle_hint)?;
         sleep(CTRL_DELAY);
-        self.read_payload(0x6B, 1)?; // ACK required; data observed 00
+        self.read_payload(0x6B, 1)
+            .map_err(Self::power_cycle_hint)?; // ACK required; data observed 00
         Ok(())
     }
 
@@ -603,7 +823,13 @@ impl<'a> Tunnel<'a> {
         sleep(CTRL_DELAY);
         let r = self.read_payload(0x6B, len)?;
         if r[0] != 0xCA {
-            return Err(err("CA reply does not start with CA — never decode shifted responses"));
+            return Err(Self::power_cycle_hint(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "CA {sub:02x} reply [{}] does not start with CA — never decode shifted responses",
+                    crate::util::hex(&r)
+                ),
+            )));
         }
         Ok(r)
     }
@@ -612,14 +838,36 @@ impl<'a> Tunnel<'a> {
     /// of the *inactive* slot as reported by the bootloader.
     pub fn dual_slot_query(&mut self) -> io::Result<(u16, u8, u32)> {
         self.control_wake()?;
-        let r = self.ca_query(0x01, 2)?;
-        if r != [0xCA, 0x00] {
-            return Err(err("CA 01 did not return [CA, 00]"));
+        let res = (|| -> io::Result<(u16, u8, u32)> {
+            let r = self.ca_query(0x01, 2)?;
+            if r != [0xCA, 0x00] {
+                return Err(Self::power_cycle_hint(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "CA 01 returned [{}], expected [ca00]",
+                        crate::util::hex(&r)
+                    ),
+                )));
+            }
+            let (start, size) = decode_ca02(&self.ca_query(0x02, 5)?)?;
+            let flag = decode_ca04(&self.ca_query(0x04, 5)?)?;
+            Ok((start, size, flag))
+        })();
+        match res {
+            Ok(v) => {
+                self.control_restore()?;
+                Ok(v)
+            }
+            Err(e) => {
+                // On a shifted reply (0x6A ACKed cleanly), switch debug port
+                // back to 0x6E so the monitor isn't left stranded on 0x6A; on
+                // NACK/timeout, stop immediately per §13.
+                if e.kind() == io::ErrorKind::InvalidData {
+                    let _ = self.control_restore();
+                }
+                Err(e)
+            }
         }
-        let (start, size) = decode_ca02(&self.ca_query(0x02, 5)?)?;
-        let flag = decode_ca04(&self.ca_query(0x04, 5)?)?;
-        self.control_restore()?;
-        Ok((start, size, flag))
     }
 
     pub fn control_restore(&mut self) -> io::Result<()> {
@@ -631,7 +879,7 @@ impl<'a> Tunnel<'a> {
         Ok(())
     }
 
-    /// Legacy backup-mode control setup (§4.2). Raw CA replies are preserved
+    /// Legacy backup-mode control setup (§4.3). Raw CA replies are preserved
     /// without decoding slot fields.
     pub fn legacy_control_setup(&mut self) -> io::Result<Vec<String>> {
         for p in [
@@ -640,17 +888,23 @@ impl<'a> Tunnel<'a> {
             vec![0xCA, 0x1E, 0x00],
             vec![0xCA],
         ] {
-            self.write_payload(0x6E, &p)?;
+            self.write_payload(0x6E, &p)
+                .map_err(Self::power_cycle_hint)?;
         }
         let mut raw = Vec::new();
         for sub in [0x02u8, 0x04] {
-            self.write_payload(0x6E, &[0xCA, sub])?;
+            self.write_payload(0x6E, &[0xCA, sub])
+                .map_err(Self::power_cycle_hint)?;
             sleep(CTRL_DELAY);
-            self.write_payload(0x6E, &[0xCA])?;
+            self.write_payload(0x6E, &[0xCA])
+                .map_err(Self::power_cycle_hint)?;
             sleep(CTRL_DELAY);
-            let r = self.read_payload(0x6F, 5)?;
+            let r = self.read_payload(0x6F, 5)
+                .map_err(Self::power_cycle_hint)?;
             if r[0] != 0x00 && r[0] != 0xCA {
-                return Err(err("legacy CA reply has unexpected leading byte"));
+                return Err(Self::power_cycle_hint(err(
+                    "legacy CA reply has unexpected leading byte",
+                )));
             }
             raw.push(crate::util::hex(&r));
         }
@@ -667,7 +921,9 @@ impl<'a> Tunnel<'a> {
                 return Ok(());
             }
         }
-        Err(err("ISP channel not enabled after 2 attempts"))
+        Err(Self::power_cycle_hint(err(
+            "ISP channel not enabled after 2 attempts",
+        )))
     }
 
     pub fn identify_scaler(&mut self) -> io::Result<(u8, u8)> {
@@ -1597,5 +1853,40 @@ pub(crate) mod tests {
         let auth = WriteAuth::new();
         assert!(t.read_sr(&auth, 0x9F).is_err());
         assert_eq!(m.write_count(), 0);
+    }
+
+    #[test]
+    fn dual_slot_query_restores_port_on_shifted_reply_and_reports_hex() {
+        let m = MockHid::new();
+        // control_wake
+        m.ack(0x6E);
+        m.ack(0x6A);
+        m.read_resp(0x6B, &[0x00]);
+        // CA 01 returns shifted bytes [0x00, 0xCA]
+        m.ack(0x6A);
+        m.ack(0x6A);
+        m.read_resp(0x6B, &[0x00, 0xCA]);
+        // control_restore must still run
+        m.ack(0x6A);
+        m.ack(0x6E);
+        m.read_resp(0x6F, &[0x01]);
+        let mut io = m.clone();
+        let mut t = Tunnel::new(&mut io);
+        let e = t.dual_slot_query().unwrap_err();
+        assert!(e.to_string().contains("CA 01 reply [00ca]"));
+        assert!(e.to_string().contains("power-cycle the monitor"));
+        assert!(m.writes().iter().any(|w| w[3] == 0x6A && w[8..10] == [0x71, 0x01]));
+    }
+
+    #[test]
+    fn control_wake_nack_suggests_power_cycle() {
+        let m = MockHid::new();
+        m.nack(0x6E);
+        let mut io = m.clone();
+        let mut t = Tunnel::new(&mut io);
+        let e = t.control_wake().unwrap_err();
+        assert!(e.to_string().contains("slave 0x6e"));
+        assert!(e.to_string().contains("power-cycle the monitor"));
+        assert_eq!(m.write_count(), 1, "must stop immediately on NACK");
     }
 }

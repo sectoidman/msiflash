@@ -185,8 +185,24 @@ pub fn steps_bar(total: u64, label: &str) -> ProgressBar {
     pb
 }
 
+/// Auto-clearing braille spinner guard: clears cleanly on `.finish()` or on
+/// scope exit (including early `?` error returns).
+pub struct Spinner(ProgressBar);
+
+impl Spinner {
+    pub fn finish(self) {
+        // Drop clears the spinner.
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        self.0.finish_and_clear();
+    }
+}
+
 /// Braille spinner for short blocking hardware operations.
-pub fn spinner(msg: &str) -> ProgressBar {
+pub fn spinner(msg: &str) -> Spinner {
     let pb = ProgressBar::with_draw_target(None, bar_target());
     pb.set_style(
         ProgressStyle::with_template("  {spinner:.cyan} {msg}")
@@ -195,12 +211,12 @@ pub fn spinner(msg: &str) -> ProgressBar {
     );
     pb.set_message(msg.to_string());
     pb.enable_steady_tick(Duration::from_millis(80));
-    pb
+    Spinner(pb)
 }
 
 /// Render a warning confirmation card to stderr and require either `--yes`
-/// or interactive `FLASH` confirmation on a TTY.
-pub fn confirm_card(yes: bool, title: &str, rows: &[(&str, String)]) -> Result<()> {
+/// or interactive confirmation typing `token` (e.g. `FLASH` or `BOOT`) on a TTY.
+pub fn confirm_card(yes: bool, token: &str, title: &str, rows: &[(&str, String)]) -> Result<()> {
     warn_card(title, rows);
     if yes {
         note("confirmed explicitly via --yes");
@@ -212,11 +228,11 @@ pub fn confirm_card(yes: bool, title: &str, rows: &[(&str, String)]) -> Result<(
         )
         .into());
     }
-    eprint!("  Type {} to confirm: ", style("FLASH").yellow().bold());
+    eprint!("  Type {} to confirm: ", style(token).yellow().bold());
     io::stderr().flush()?;
     let mut line = String::new();
     io::stdin().read_line(&mut line)?;
-    if line.trim() != "FLASH" {
+    if line.trim() != token {
         return Err(err("confirmation declined").into());
     }
     Ok(())

@@ -150,6 +150,104 @@ fn user_flag_commit_vector() {
     assert_eq!(reports[0][..8], [0x05, 0x01, 0x00, 0x94, 0x06, 0x00, 0x00, 0x00]);
 }
 
+#[test]
+fn slot_identity_header_0xf800_vectors() {
+    let v = vectors();
+    let base = "/scaler_rtd2739/slot_identity_header_0xf800";
+    assert_eq!(slot_identity_addr(2), 0x02F800);
+    assert_eq!(slot_identity_addr(58), 0x3AF800);
+
+    let raw_a = hx(&v, &format!("{base}/slot_a_raw_40b_hex"));
+    let mut buf_a = [0xFFu8; SLOT_IDENTITY_LEN];
+    buf_a[..raw_a.len()].copy_from_slice(&raw_a);
+    let id_a = parse_slot_identity(&buf_a).unwrap().unwrap();
+    assert_eq!(id_a.fw_version, v.pointer(&format!("{base}/slot_a_decoded/fw_version")).unwrap().as_str().unwrap());
+    assert_eq!(id_a.tag, 0x02);
+    assert_eq!(id_a.model, v.pointer(&format!("{base}/slot_a_decoded/model")).unwrap().as_str().unwrap());
+    assert_eq!(id_a.panel, v.pointer(&format!("{base}/slot_a_decoded/panel")).unwrap().as_str().unwrap());
+    assert_eq!(id_a.model_index, None);
+
+    let raw_b = hx(&v, &format!("{base}/slot_b_raw_41b_hex"));
+    let mut buf_b = [0xFFu8; SLOT_IDENTITY_LEN];
+    buf_b[..raw_b.len()].copy_from_slice(&raw_b);
+    let id_b = parse_slot_identity(&buf_b).unwrap().unwrap();
+    assert_eq!(id_b.fw_version, v.pointer(&format!("{base}/slot_b_decoded/fw_version")).unwrap().as_str().unwrap());
+    assert_eq!(id_b.tag, 0x02);
+    assert_eq!(id_b.model, v.pointer(&format!("{base}/slot_b_decoded/model")).unwrap().as_str().unwrap());
+    assert_eq!(id_b.panel, v.pointer(&format!("{base}/slot_b_decoded/panel")).unwrap().as_str().unwrap());
+    assert_eq!(id_b.model_index, Some(0xAF));
+
+    // Blank slot returns Ok(None)
+    assert_eq!(parse_slot_identity(&[0xFF; SLOT_IDENTITY_LEN]).unwrap(), None);
+
+    // Offline image validation: accepts matching model/panel, refuses blank or wrong model/panel/index
+    let mut img = vec![0xFFu8; 0x10000];
+    assert!(validate_scaler_image(&img).is_err()); // blank refused
+    img[0xF800..0xF800 + raw_b.len()].copy_from_slice(&raw_b);
+    assert_eq!(validate_scaler_image(&img).unwrap(), id_b);
+    img[0xF800..0xF800 + raw_a.len()].copy_from_slice(&raw_a);
+    img[0xF800 + raw_a.len()..0xF800 + SLOT_IDENTITY_LEN].fill(0xFF);
+    assert_eq!(validate_scaler_image(&img).unwrap(), id_a);
+    // Wrong model refused
+    let mut wrong_model = img.clone();
+    wrong_model[0xF806] = b'X';
+    assert!(validate_scaler_image(&wrong_model).is_err());
+    // Wrong model_index refused
+    let mut wrong_idx = vec![0xFFu8; 0x10000];
+    let mut rb_bad = raw_b.clone();
+    let idx_pos = rb_bad.len() - 2;
+    rb_bad[idx_pos] = 0x99;
+    wrong_idx[0xF800..0xF800 + rb_bad.len()].copy_from_slice(&rb_bad);
+    assert!(validate_scaler_image(&wrong_idx).is_err());
+}
+
+#[test]
+fn zero_isp_rid01_version_query_vectors() {
+    let v = vectors();
+    let base = "/scaler_rtd2739/zero_isp_rid01_version_queries";
+
+    let pad64 = |prefix: Vec<u8>| -> Vec<u8> {
+        let mut b = vec![0u8; 64];
+        b[..prefix.len()].copy_from_slice(&prefix);
+        b
+    };
+
+    let fw_out = hx(&v, &format!("{base}/fw_version_out_hex"));
+    let mi_out = hx(&v, &format!("{base}/model_index_out_hex"));
+    let ct_out = hx(&v, &format!("{base}/controller_out_hex"));
+    let pn_out = hx(&v, &format!("{base}/panel_out_hex"));
+    assert_eq!(encode_rid01_get(b"58001<0").unwrap()[..fw_out.len()], fw_out[..]);
+    assert_eq!(encode_rid01_get(b"5800140").unwrap()[..mi_out.len()], mi_out[..]);
+    assert_eq!(encode_rid01_get(b"5800150").unwrap()[..ct_out.len()], ct_out[..]);
+    assert_eq!(encode_rid01_get(b"58001?0").unwrap()[..pn_out.len()], pn_out[..]);
+
+    let fw_in = pad64(hx(&v, &format!("{base}/fw_version_in_prefix_hex")));
+    let mi_in = pad64(hx(&v, &format!("{base}/model_index_in_prefix_hex")));
+    let ct_in = pad64(hx(&v, &format!("{base}/controller_in_prefix_hex")));
+    let pn_in = pad64(hx(&v, &format!("{base}/panel_in_prefix_hex")));
+
+    let mut m = MockIo {
+        writes: vec![],
+        responses: VecDeque::from([fw_in.clone(), mi_in.clone(), ct_in.clone(), pn_in.clone()]),
+    };
+    let info = query_running_info(&mut m).unwrap();
+    assert_eq!(info.fw_version, v.pointer(&format!("{base}/fw_version_decoded")).unwrap().as_str().unwrap());
+    assert_eq!(info.model_index, 0xAF);
+    assert_eq!(info.controller, v.pointer(&format!("{base}/controller_decoded")).unwrap().as_str().unwrap());
+    assert_eq!(info.panel, v.pointer(&format!("{base}/panel_decoded")).unwrap().as_str().unwrap());
+    assert_eq!(m.writes.len(), 4);
+    assert_eq!(m.writes[0][..fw_out.len()], fw_out[..]);
+    assert_eq!(m.writes[3][..pn_out.len()], pn_out[..]);
+
+    // Malformed prefix / missing CR refused
+    let mut bad = fw_in;
+    bad[1] = b'X';
+    assert!(decode_rid01_fw_version(&bad).is_err());
+    let mut bad_panel = pn_in;
+    bad_panel[8] = 100; // exceeds 64-byte report
+    assert!(decode_rid01_panel(&bad_panel).is_err());
+}
+
 // --- HID record framing --------------------------------------------------------
 
 #[test]

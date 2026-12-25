@@ -61,7 +61,7 @@ fn find_companion(backup: &Path, suffix: &str) -> PathBuf {
     appended
 }
 
-pub fn backup(out: &Path) -> Result<()> {
+fn backup_with_hid(hid: &mut Hidraw, out: &Path) -> Result<(Vec<u8>, Vec<u8>)> {
     let sidecar_path = util::append_ext(out, ".json");
     let edid_path = util::append_ext(out, ".edid");
     for p in [out, &sidecar_path, &edid_path] {
@@ -69,24 +69,11 @@ pub fn backup(out: &Path) -> Result<()> {
             return Err(err(format!("refusing to overwrite existing {}", p.display())).into());
         }
     }
-    ui::note("full 8 MiB backup takes ~18 min — consider running under `systemd-inhibit --what=sleep:idle`");
-    let _lock = hidraw::session_lock()?;
-    let info = hidraw::find(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS)?;
-    let mut hid = Hidraw::open(&info)?;
-    let mut t = Tunnel::new(&mut hid);
+    let mut t = Tunnel::new(hid);
 
     let sp = ui::spinner("Entering ISP & verifying scaler / GD25Q64C / byte-0 overlap…");
-    let legacy_raw = match t.legacy_control_setup() {
-        Ok(r) => r,
-        Err(e) => {
-            sp.finish_and_clear();
-            return Err(e.into());
-        }
-    };
-    if let Err(e) = t.isp_enter() {
-        sp.finish_and_clear();
-        return Err(e.into());
-    }
+    let legacy_raw = t.legacy_control_setup()?;
+    t.isp_enter()?;
     let setup = (|| -> io::Result<((u8, u8), [u8; 8])> {
         let sid = t.identify_scaler()?;
         t.scaler_branches()?;
@@ -94,7 +81,7 @@ pub fn backup(out: &Path) -> Result<()> {
         t.address_zero_overlap()?;
         Ok((sid, fid))
     })();
-    sp.finish_and_clear();
+    sp.finish();
     let (sid, fid) = match setup {
         Ok(v) => v,
         Err(e) => {
@@ -151,7 +138,7 @@ pub fn backup(out: &Path) -> Result<()> {
         .unwrap_or_default();
 
     let exit_result = t.exit_isp_nonreset();
-    sp2.finish_and_clear();
+    sp2.finish();
     let edid_after = live_edid().ok();
     let edid_unchanged = match (&edid_before, &edid_after) {
         (Some(a), Some(b)) => a == b,
@@ -203,7 +190,7 @@ pub fn backup(out: &Path) -> Result<()> {
         ui::badge_err("EDID not found or changed")
     };
     let status = if validated {
-        ui::badge_ok("validated rollback image (all §8 checks passed)")
+        ui::badge_ok("validated rollback image (all integrity checks passed)")
     } else {
         ui::badge_err("NOT validated — see sidecar")
     };
@@ -224,48 +211,106 @@ pub fn backup(out: &Path) -> Result<()> {
     );
     exit_result?;
     if validated {
-        Ok(())
+        Ok((dump, edid_before.expect("validated requires edid_before")))
     } else {
         Err(err("backup saved but NOT a validated rollback image — see sidecar checks").into())
     }
 }
 
-pub fn inspect() -> Result<()> {
+pub fn backup(out: Option<&Path>) -> Result<()> {
+    let out = out
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| util::default_backup_path("scaler_backup", &[".json", ".edid"]));
+    let sidecar_path = util::append_ext(&out, ".json");
+    let edid_path = util::append_ext(&out, ".edid");
+    for p in [&out, &sidecar_path, &edid_path] {
+        if p.exists() {
+            return Err(err(format!("refusing to overwrite existing {}", p.display())).into());
+        }
+    }
+    ui::note("full 8 MiB backup takes ~18 min — consider running under `systemd-inhibit --what=sleep:idle`");
     let _lock = hidraw::session_lock()?;
     let info = hidraw::find(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS)?;
     let mut hid = Hidraw::open(&info)?;
-    let mut t = Tunnel::new(&mut hid);
+    backup_with_hid(&mut hid, &out)?;
+    Ok(())
+}
 
-    let sp = ui::spinner("Querying dual-slot status & reading bank-0 table / slot flags…");
-    let (start, size, flag) = match t.dual_slot_query() {
-        Ok(v) => v,
-        Err(e) => {
-            sp.finish_and_clear();
-            return Err(e.into());
-        }
-    };
-    if let Err(e) = t.isp_enter() {
-        sp.finish_and_clear();
-        return Err(e.into());
+fn fmt_slot_ver(id: &Option<SlotIdentity>) -> String {
+    match id {
+        Some(i) => format!("FW.{}", i.fw_version),
+        None => "(blank)".into(),
     }
+}
+
+pub fn inspect(use_isp: bool) -> Result<()> {
+    let _lock = hidraw::session_lock()?;
+    let info = hidraw::find(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS)?;
+    let mut hid = Hidraw::open(&info)?;
+
+    let sp = ui::spinner(if use_isp {
+        "Querying live CA, per-slot flash headers (146 B) & running FW…"
+    } else {
+        "Querying live dual-slot status & running FW…"
+    });
+    // Run the 0x6E/0x6A CA query before Report ID 0x01 ASCII queries so
+    // MCU-to-scaler 58001* traffic cannot collide with the debug-port wake.
+    let (start, size, flag) = Tunnel::new(&mut hid).dual_slot_query()?;
+
+    if !use_isp {
+        let running = query_running_info(&mut hid)?;
+        sp.finish();
+        let slot_summary = match (start, flag) {
+            (58, 0x01F304) => format!("Slot A {}  ·  Slot B {}", ui::badge_ok("ACTIVE"), ui::accent("TARGET")),
+            (2, 0x01E304) => format!("Slot B {}  ·  Slot A {}", ui::badge_ok("ACTIVE"), ui::accent("TARGET")),
+            _ => ui::badge_warn("non-standard CA slot mapping"),
+        };
+        ui::card(
+            "RTD2739 Scaler · Dual-Slot Status",
+            &[
+                (
+                    "Running FW",
+                    format!(
+                        "{}  ·  controller {}  ·  model {:#04x}",
+                        ui::accent(format!("FW.{}", running.fw_version)),
+                        running.controller,
+                        running.model_index
+                    ),
+                ),
+                ("Panel", running.panel),
+                ("Live CA", format!("start_bank={start}  fw_code_size={size}  flag={flag:#08x}")),
+                ("Slots", slot_summary),
+                ("Mode", ui::badge_ok("live query (pass --isp to read both slot versions; briefly resets screen)")),
+            ],
+        );
+        return Ok(());
+    }
+
+    let mut t = Tunnel::new(&mut hid);
+    t.isp_enter()?;
     let res = (|| -> io::Result<_> {
         let sid = t.identify_scaler()?;
         t.scaler_branches()?;
         let fid = t.identify_flash()?;
-        // Read only the 40-byte A/B table and two 5-byte flags (50 B total,
-        // <1 s halted in ISP) instead of full banks 0 and 1 (~17 s).
+        // Read only the 40 B A/B table, two 5 B flags, and two 48 B +0x00F800
+        // identity headers (146 B total, ~85 ms halted in ISP).
         let table = t.read_range(TABLE_A_OFFSET as u32, 40)?;
         let a = parse_slot(&table[0..20])?;
         let b = parse_slot(&table[20..40])?;
         check_geometry(&a, &b)?;
         let fa = t.read_range(a.flag_addr(), a.flag_len as usize)?;
         let fb = t.read_range(b.flag_addr(), b.flag_len as usize)?;
-        Ok((sid, fid, a, b, fa, fb))
+        let raw_a = t.read_range(slot_identity_addr(a.start_bank), SLOT_IDENTITY_LEN)?;
+        let raw_b = t.read_range(slot_identity_addr(b.start_bank), SLOT_IDENTITY_LEN)?;
+        let id_a = parse_slot_identity(&raw_a)?;
+        let id_b = parse_slot_identity(&raw_b)?;
+        Ok((sid, fid, a, b, fa, fb, id_a, id_b))
     })();
     let exit_res = t.exit_isp_nonreset();
-    sp.finish_and_clear();
-    let (sid, fid, a, b, fa, fb) = res?;
+    let (sid, fid, a, b, fa, fb, id_a, id_b) = res?;
     exit_res?;
+    let running = query_running_info(&mut hid)?;
+    sp.finish();
 
     let inactive = if start == a.start_bank && flag == a.flag_addr() {
         "A"
@@ -275,16 +320,38 @@ pub fn inspect() -> Result<()> {
         return Err(err("live CA query matches neither bank-0 slot entry").into());
     };
     let active = if inactive == "A" { "B" } else { "A" };
+    let active_id = if active == "A" { &id_a } else { &id_b };
+    let cross_check = match active_id {
+        Some(id) if id.fw_version == running.fw_version => {
+            ui::badge_ok(&format!("bank-0 table, live CA & running FW.{} all agree", running.fw_version))
+        }
+        Some(id) => ui::badge_warn(&format!(
+            "bank-0 table agrees with CA, but active slot says FW.{} vs running FW.{}",
+            id.fw_version, running.fw_version
+        )),
+        None => ui::badge_warn("bank-0 table agrees with CA, but active slot +0xF800 header is blank"),
+    };
 
     ui::card(
         "RTD2739 Scaler · Dual-Slot Inspection",
         &[
+            (
+                "Running FW",
+                format!(
+                    "{}  ·  controller {}  ·  model {:#04x}",
+                    ui::accent(format!("FW.{}", running.fw_version)),
+                    running.controller,
+                    running.model_index
+                ),
+            ),
+            ("Panel", running.panel),
             ("Scaler ID", format!("{:02x}/{:02x}  {}", sid.0, sid.1, ui::dim("(RTD2739 class, type 0x47)"))),
             ("SPI Flash", format!("{}  {}", util::hex(&fid), ui::dim("(GD25Q64C · 8 MiB)"))),
             (
                 "Slot A",
                 format!(
-                    "banks {:>2}..{:<3}  flag @{:#08x}  [{}]  {}",
+                    "{}  banks {:>2}..{:<3}  flag @{:#08x}  [{}]  {}",
+                    ui::bold(format!("{:<7}", fmt_slot_ver(&id_a))),
                     a.start_bank,
                     a.end_bank,
                     a.flag_addr(),
@@ -295,7 +362,8 @@ pub fn inspect() -> Result<()> {
             (
                 "Slot B",
                 format!(
-                    "banks {:>2}..{:<3}  flag @{:#08x}  [{}]  {}",
+                    "{}  banks {:>2}..{:<3}  flag @{:#08x}  [{}]  {}",
+                    ui::bold(format!("{:<7}", fmt_slot_ver(&id_b))),
                     b.start_bank,
                     b.end_bank,
                     b.flag_addr(),
@@ -304,14 +372,13 @@ pub fn inspect() -> Result<()> {
                 ),
             ),
             ("Live CA", format!("start_bank={start}  fw_code_size={size}  flag={flag:#08x}")),
-            ("Table Match", ui::badge_ok("bank-0 partition table agrees with live CA")),
+            ("Cross-Check", cross_check),
         ],
     );
     Ok(())
 }
 
-pub fn flash(image_path: &Path, backup_path: &Path, yes: bool) -> Result<()> {
-    // --- Offline gates: verified backup + baseline EDID ---------------------
+fn verify_existing_backup(backup_path: &Path) -> Result<(SlotRecord, SlotRecord, Vec<u8>)> {
     let backup = fs::read(backup_path)?;
     if backup.len() != FLASH_SIZE as usize {
         return Err(err("backup is not a full 8 MiB image").into());
@@ -336,7 +403,11 @@ pub fn flash(image_path: &Path, backup_path: &Path, yes: bool) -> Result<()> {
     let a = parse_slot(&backup[TABLE_A_OFFSET..TABLE_A_OFFSET + 20])?;
     let b = parse_slot(&backup[TABLE_B_OFFSET..TABLE_B_OFFSET + 20])?;
     check_geometry(&a, &b)?;
+    Ok((a, b, baseline_edid))
+}
 
+pub fn flash(image_path: &Path, backup_opt: Option<&Path>, yes: bool) -> Result<()> {
+    // --- Offline gate 1: validated 56-bank payload --------------------------
     let image = fs::read(image_path)?;
     if image.len() != 56 * BANK_SIZE as usize {
         return Err(err(format!(
@@ -344,46 +415,109 @@ pub fn flash(image_path: &Path, backup_path: &Path, yes: bool) -> Result<()> {
             56 * BANK_SIZE
         )).into());
     }
+    let img_id = validate_scaler_image(&image)?;
     let image_sha = util::sha256_hex(&image);
+
+    // --- Offline gate 2: reuse existing verified backup or plan auto-backup --
+    let (backup_path, existing, backup_row, runtime_row) = match backup_opt {
+        Some(p) if p.exists() => {
+            let verified = verify_existing_backup(p)?;
+            (
+                p.to_path_buf(),
+                Some(verified),
+                format!("{}  {}", p.display(), ui::badge_ok("existing verified")),
+                "~11–12 min · run under `systemd-inhibit --what=sleep:idle`".into(),
+            )
+        }
+        Some(p) => {
+            for ext in [".json", ".edid"] {
+                let c = util::append_ext(p, ext);
+                if c.exists() {
+                    return Err(err(format!("refusing to overwrite existing {}", c.display())).into());
+                }
+            }
+            (
+                p.to_path_buf(),
+                None,
+                format!("{}  (will save verified 8 MiB dump first)", p.display()),
+                "~30 min (~18 min backup + ~11–12 min flash) · use `systemd-inhibit --what=sleep:idle`".into(),
+            )
+        }
+        None => {
+            let p = util::default_backup_path("scaler_backup", &[".json", ".edid"]);
+            (
+                p.clone(),
+                None,
+                format!("{}  (will auto-save verified 8 MiB dump first)", p.display()),
+                "~30 min (~18 min backup + ~11–12 min flash) · use `systemd-inhibit --what=sleep:idle`".into(),
+            )
+        }
+    };
 
     ui::confirm_card(
         yes,
+        "FLASH",
         "Gated Operation · RTD2739 Scaler A/B Flash",
         &[
             ("Image", format!("{}  ({} bytes · 56 banks)", ui::bold(image_path.display()), ui::commas(image.len()))),
+            (
+                "Payload ID",
+                format!(
+                    "{}  ·  {}  ·  {}",
+                    ui::accent(format!("FW.{}", img_id.fw_version)),
+                    img_id.model,
+                    img_id.panel
+                ),
+            ),
             ("SHA-256", image_sha),
             ("Target", "inactive slot (live CA; active slot & bank 0 locked)".into()),
-            ("Backup", format!("{}  {}", backup_path.display(), ui::badge_ok("verified"))),
-            ("Runtime", "~11–12 min · run under `systemd-inhibit --what=sleep:idle`".into()),
+            ("Backup", backup_row),
+            ("Runtime", runtime_row),
         ],
     )?;
 
-    // --- Live gates + ISP flash + reset --------------------------------------
+    // --- Live gates + optional backup + ISP flash + reset -------------------
     let _lock = hidraw::session_lock()?;
     let info = hidraw::find(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS)?;
     let mut hid = Hidraw::open(&info)?;
-    let prev_active = flash_session(&mut hid, &image, &a, &b)?;
+    let took_backup = existing.is_none();
+    let (a, b, baseline_edid) = match existing {
+        Some(v) => v,
+        None => {
+            let (dump, edid) = backup_with_hid(&mut hid, &backup_path)?;
+            let a = parse_slot(&dump[TABLE_A_OFFSET..TABLE_A_OFFSET + 20])?;
+            let b = parse_slot(&dump[TABLE_B_OFFSET..TABLE_B_OFFSET + 20])?;
+            check_geometry(&a, &b)?;
+            (a, b, edid)
+        }
+    };
+    let prev_active = match flash_session(&mut hid, &image, &a, &b) {
+        Ok(v) => v,
+        Err(e) => {
+            if took_backup {
+                ui::note(&format!(
+                    "verified 8 MiB backup is saved at {} — pass `--backup {}` on retry to skip re-dumping",
+                    backup_path.display(),
+                    backup_path.display()
+                ));
+            }
+            return Err(e.into());
+        }
+    };
     drop(hid);
 
     let sp = ui::spinner("Reset issued · waiting for monitor reboot & HID re-enumeration…");
     sleep(Duration::from_secs(6));
-    let mut hid2 = match hidraw::wait_and_open(
+    let mut hid2 = hidraw::wait_and_open(
         VID,
         PID,
         Some(IFACE),
         REQUIRED_REPORT_IDS,
         Duration::from_secs(20),
-    ) {
-        Ok(h) => h,
-        Err(e) => {
-            sp.finish_and_clear();
-            return Err(e.into());
-        }
-    };
-    let mut t2 = Tunnel::new(&mut hid2);
-    let q2 = t2.dual_slot_query();
-    sp.finish_and_clear();
-    let (start2, _size2, flag2) = q2?;
+    )?;
+    let (start2, _size2, flag2) = Tunnel::new(&mut hid2).dual_slot_query()?;
+    let running2 = query_running_info(&mut hid2).ok();
+    sp.finish();
     if start2 != prev_active.start_bank || flag2 != prev_active.flag_addr() {
         return Err(err(format!(
             "post-boot CA query ({start2}, {flag2:#x}) does not point at the previous active slot — boot switch NOT confirmed"
@@ -391,18 +525,30 @@ pub fn flash(image_path: &Path, backup_path: &Path, yes: bool) -> Result<()> {
     }
     let sp2 = ui::spinner("Waiting for DisplayPort EDID link retrain…");
     let edid_now = wait_live_edid(&baseline_edid, Duration::from_secs(10));
-    sp2.finish_and_clear();
+    sp2.finish();
     let edid_ok = edid_now.as_deref() == Some(baseline_edid.as_slice());
     let edid_str = if edid_ok {
         ui::badge_ok("matches baseline")
     } else {
         ui::badge_err("MISMATCH — inspect before further use")
     };
+    let fw_str = match &running2 {
+        Some(r) if r.fw_version == img_id.fw_version => {
+            ui::badge_ok(&format!("FW.{} confirmed live", r.fw_version))
+        }
+        Some(r) => ui::badge_warn(&format!(
+            "running FW.{} (expected FW.{})",
+            r.fw_version, img_id.fw_version
+        )),
+        None => ui::dim("not reported"),
+    };
     ui::card(
         "RTD2739 Scaler · A/B Update Complete",
         &[
             ("Boot Switch", ui::badge_ok(&format!("confirmed (next target: bank {start2}, flag {flag2:#08x})"))),
+            ("Running FW", fw_str),
             ("Live EDID", edid_str),
+            ("Backup", backup_path.display().to_string()),
             ("Next Step", "Reset OSD settings and AC power cycle the monitor".into()),
         ],
     );
@@ -424,30 +570,19 @@ pub(crate) fn flash_session(
 ) -> io::Result<SlotRecord> {
     let mut t = Tunnel::new(io);
     let sp = ui::spinner("Querying dual-slot status & verifying target identity…");
-    let (start, size, flag_addr) = match t.dual_slot_query() {
-        Ok(v) => v,
-        Err(e) => {
-            sp.finish_and_clear();
-            return Err(e);
-        }
-    };
+    let (start, size, flag_addr) = t.dual_slot_query()?;
     let (inactive, active) = if start == a.start_bank && flag_addr == a.flag_addr() {
         (a, b)
     } else if start == b.start_bank && flag_addr == b.flag_addr() {
         (b, a)
     } else {
-        sp.finish_and_clear();
         return Err(err("live CA 02/04 does not match the inactive slot in bank 0's table — refusing"));
     };
     if size as u32 != inactive.bank_count() || inactive.bank_count() != 56 {
-        sp.finish_and_clear();
         return Err(err("fw_code_size / slot geometry mismatch — refusing"));
     }
     let slot_name = if inactive.start_bank == a.start_bank { "A" } else { "B" };
-    if let Err(e) = t.isp_enter() {
-        sp.finish_and_clear();
-        return Err(e);
-    }
+    t.isp_enter()?;
     let prep = (|| -> io::Result<_> {
         t.identify_scaler()?;
         t.scaler_branches()?;
@@ -463,7 +598,7 @@ pub(crate) fn flash_session(
         let wp = t.wp_release(&auth)?;
         Ok((auth, sr, wp))
     })();
-    sp.finish_and_clear();
+    sp.finish();
     let (auth, sr, wp) = match prep {
         Ok(v) => v,
         Err(e) => {
@@ -491,7 +626,7 @@ pub(crate) fn flash_session(
     let r_sr = t.sr_reprotect(&auth, sr);
     let r_wp = t.wp_restore(&auth, wp);
     let restore = r_sr.and(r_wp);
-    sp_res.finish_and_clear();
+    sp_res.finish();
 
     if let Err(e) = body {
         let _ = t.exit_isp_nonreset();
@@ -523,41 +658,37 @@ fn flash_body(
     let flag = t.read_range(flag_addr, 5)?;
     if flag != [0xFF; 5] {
         let sp = ui::spinner("Clearing inactive slot flag sector…");
-        let r = (|| -> io::Result<()> {
-            let sector_base = flag_addr & 0xFFFFF000;
-            let sector = t.read_range(sector_base, 4096)?;
-            let fo = (flag_addr - sector_base) as usize;
-            let mut preserved = sector;
-            preserved[fo..fo + 5].fill(0xFF);
-            let has_preserved = preserved.iter().any(|&b| b != 0xFF);
-            t.erase_flag_sector(auth, flag_addr, inactive.flag_sector)?;
-            let crc = t.range_crc(auth, sector_base, sector_base + 4095)?;
-            if crc != 0x09 {
-                return Err(err(format!("flag sector erase CRC {crc:#04x} != 0x09")));
-            }
-            let erased = t.read_range(sector_base, 4096)?;
-            if erased.iter().any(|&b| b != 0xFF) {
-                return Err(err("flag sector not fully erased"));
-            }
-            if has_preserved {
-                for p in 0..16u32 {
-                    let page = &preserved[p as usize * 256..(p as usize + 1) * 256];
-                    if page.iter().any(|&b| b != 0xFF) {
-                        t.program_page(auth, sector_base + p * 256, page, (sector_base, sector_base + 4096))?;
-                    }
-                }
-                let rb = t.read_range(sector_base, 4096)?;
-                if rb != preserved {
-                    return Err(err("flag sector preserved bytes read-back mismatch"));
+        let sector_base = flag_addr & 0xFFFFF000;
+        let sector = t.read_range(sector_base, 4096)?;
+        let fo = (flag_addr - sector_base) as usize;
+        let mut preserved = sector;
+        preserved[fo..fo + 5].fill(0xFF);
+        let has_preserved = preserved.iter().any(|&b| b != 0xFF);
+        t.erase_flag_sector(auth, flag_addr, inactive.flag_sector)?;
+        let crc = t.range_crc(auth, sector_base, sector_base + 4095)?;
+        if crc != 0x09 {
+            return Err(err(format!("flag sector erase CRC {crc:#04x} != 0x09")));
+        }
+        let erased = t.read_range(sector_base, 4096)?;
+        if erased.iter().any(|&b| b != 0xFF) {
+            return Err(err("flag sector not fully erased"));
+        }
+        if has_preserved {
+            for p in 0..16u32 {
+                let page = &preserved[p as usize * 256..(p as usize + 1) * 256];
+                if page.iter().any(|&b| b != 0xFF) {
+                    t.program_page(auth, sector_base + p * 256, page, (sector_base, sector_base + 4096))?;
                 }
             }
-            if t.read_range(flag_addr, 5)? != [0xFF; 5] {
-                return Err(err("flag bytes not cleared to FF"));
+            let rb = t.read_range(sector_base, 4096)?;
+            if rb != preserved {
+                return Err(err("flag sector preserved bytes read-back mismatch"));
             }
-            Ok(())
-        })();
-        sp.finish_and_clear();
-        r?;
+        }
+        if t.read_range(flag_addr, 5)? != [0xFF; 5] {
+            return Err(err("flag bytes not cleared to FF"));
+        }
+        sp.finish();
     }
 
     // Step 6: erase/program/verify every mapped bank, descending.
@@ -624,9 +755,8 @@ fn flash_body(
 
     // Step 7: commit only after every bank passed CRC and byte verification.
     let sp = ui::spinner(&format!("Committing 5-byte slot flag at {flag_addr:#08x}…"));
-    let cr = t.commit_flag(auth, flag_addr);
-    sp.finish_and_clear();
-    cr?;
+    t.commit_flag(auth, flag_addr)?;
+    sp.finish();
     ui::step(&format!("Slot flag committed & verified at {flag_addr:#08x}"));
     Ok(())
 }

@@ -73,6 +73,41 @@
       "crc8_5b": "0x14",
       "slot_b_target_addr": "0x01F304",
       "slot_a_target_addr": "0x01E304"
+    },
+    "slot_identity_header_0xf800": {
+      "slot_relative_offset": "0x00F800",
+      "slot_a_phys_addr": "0x02F800",
+      "slot_a_raw_40b_hex": "30 31 30 ff 02 ff 4d 50 47 32 37 32 55 58 20 4f 4c 45 44 ff 53 44 43 20 51 4d 43 32 36 35 41 41 30 31 2d 44 30 31 ff ff",
+      "slot_a_decoded": {
+        "fw_version": "010",
+        "tag": "0x02",
+        "model": "MPG272UX OLED",
+        "panel": "SDC QMC265AA01-D01",
+        "model_index": null
+      },
+      "slot_b_phys_addr": "0x3AF800",
+      "slot_b_raw_41b_hex": "30 32 31 ff 02 ff 4d 50 47 32 37 32 55 58 20 4f 4c 45 44 ff 53 44 43 20 51 4d 43 32 36 35 41 41 30 31 2d 44 30 31 ff af ff",
+      "slot_b_decoded": {
+        "fw_version": "021",
+        "tag": "0x02",
+        "model": "MPG272UX OLED",
+        "panel": "SDC QMC265AA01-D01",
+        "model_index": "0xAF"
+      }
+    },
+    "zero_isp_rid01_version_queries": {
+      "fw_version_out_hex": "01 35 38 30 30 31 3c 30 0d",
+      "fw_version_in_prefix_hex": "01 35 62 30 30 31 3c 30 30 32 31 0d",
+      "fw_version_decoded": "021",
+      "model_index_out_hex": "01 35 38 30 30 31 34 30 0d",
+      "model_index_in_prefix_hex": "01 35 62 30 30 31 34 30 30 30 af 0d",
+      "model_index_decoded": "0xAF",
+      "controller_out_hex": "01 35 38 30 30 31 35 30 0d",
+      "controller_in_prefix_hex": "01 35 62 30 30 31 35 30 56 32 31 0d",
+      "controller_decoded": "V21",
+      "panel_out_hex": "01 35 38 30 30 31 3f 30 0d",
+      "panel_in_prefix_hex": "01 35 62 30 30 31 3f 30 12 53 44 43 20 51 4d 43 32 36 35 41 41 30 31 2d 44 30 31 00",
+      "panel_decoded": "SDC QMC265AA01-D01"
     }
   },
   "usb_c_hub_vl817_vl103r": {

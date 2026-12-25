@@ -1,15 +1,16 @@
-//! VL817 + VL103R Share-SPI read-only access (docs/usb-c-hub/protocol.md).
+//! VL817 + VL103R Share-SPI backup, inspection, and gated VL103R PD flashing
+//! (docs/usb-c-hub/protocol.md).
 //!
-//! PD firmware updates are delegated to fwupd (VIA Labs plugin); this module
-//! intentionally contains NO write-shaped control transfers. It provides the
-//! verified 256 KiB backup and identity/health inspection that must precede
-//! any fwupd write.
+//! VL817 hub regions (0x00000..0x1FFFF), Copy B fallback (0x28000..0x2FFFF),
+//! unused flash (0x30000..0x3FFFF), chip erase (0xC7), and hub soft replug
+//! (0xF6) are hard-blocked at the transport layer: only the 32 KiB VL103R
+//! primary slot (0x20000..0x27FFF) is ever writable.
 
 use crate::hidraw;
 use crate::ui;
 use crate::util::{self, be16, err, le16, Result, Sidecar};
 use crc::{Algorithm, Crc, CRC_16_USB};
-use nusb::transfer::{ControlIn, ControlType, Recipient};
+use nusb::transfer::{ControlIn, ControlOut, ControlType, Recipient};
 use nusb::{DeviceInfo, MaybeFuture};
 use std::fs;
 use std::io;
@@ -34,10 +35,33 @@ const CRC16USB: Crc<u16> = Crc::<u16>::new(&CRC_16_USB);
 pub const PD_PRIMARY: u32 = 0x20000;
 pub const PD_FALLBACK: u32 = 0x28000;
 pub const PD_SLOT_SIZE: usize = 0x8000;
-/// VL817 hub regions — hard-blocked from any write by policy (and this module
-/// has no write path at all).
+pub const SECTOR_SIZE: u32 = 0x1000;
+/// VL817 hub regions — hard-blocked from any write.
 pub const HUB_REGION: (u32, u32) = (0x00000, 0x20000);
 pub const BOARD_TAG: &[u8] = b"idh3552_A0______idc0097_ids0021_";
+
+fn sleep_hw(d: Duration) {
+    if !cfg!(test) {
+        std::thread::sleep(d);
+    }
+}
+
+/// Hard address fence for VL103R Share-SPI writes: ONLY the 32 KiB primary PD
+/// slot (`0x20000..0x28000`) is writable. VL817 hub copies (`0x00000..0x1FFFF`),
+/// Copy B fallback (`0x28000..0x2FFFF`), and unused flash (`0x30000..0x3FFFF`)
+/// are unconditionally refused before any USB transfer is issued.
+pub fn check_pd_write_range(addr: u32, len: u32) -> io::Result<()> {
+    let end = addr
+        .checked_add(len)
+        .ok_or_else(|| err("SPI write address overflow"))?;
+    if len == 0 || addr < PD_PRIMARY || end > PD_PRIMARY + PD_SLOT_SIZE as u32 {
+        return Err(err(format!(
+            "SPI write range {addr:#07x}..{end:#07x} outside allowed VL103R primary PD slot {PD_PRIMARY:#07x}..{:#07x}",
+            PD_PRIMARY + PD_SLOT_SIZE as u32
+        )));
+    }
+    Ok(())
+}
 
 /// SPI address/opcode encoding for vendor control transfers (§5).
 pub fn spi_addr(a: u32, op: u8) -> (u16, u16) {
@@ -129,6 +153,40 @@ pub fn validate_pd_image(img: &[u8]) -> io::Result<PdInfo> {
         return Err(err("PD image board identity tag not found"));
     }
     Ok(info)
+}
+
+/// Load a validated 32 KiB VL103R PD payload from either a standalone 32 KiB
+/// PD slot image or a 256 KiB Share-SPI image (extracting only primary
+/// `0x20000..0x28000` after verifying full dump structure and both PD slots).
+pub fn load_pd_payload(raw: &[u8]) -> io::Result<(Vec<u8>, PdInfo, String)> {
+    match raw.len() {
+        PD_SLOT_SIZE => {
+            let info = validate_pd_image(raw)?;
+            Ok((raw.to_vec(), info, "32 KiB VL103R PD image".into()))
+        }
+        n if n == FLASH_SIZE as usize => {
+            let checks = validate_dump(raw)?;
+            if !dump_validated(&checks) {
+                return Err(err("256 KiB combined image failed Share-SPI structural/CRC validation"));
+            }
+            let primary = &raw[PD_PRIMARY as usize..PD_PRIMARY as usize + PD_SLOT_SIZE];
+            let fallback = &raw[PD_FALLBACK as usize..PD_FALLBACK as usize + PD_SLOT_SIZE];
+            let info = validate_pd_image(primary)?;
+            let fb_info = validate_pd_image(fallback)?;
+            let src = if primary == fallback {
+                "32 KiB PD slice @0x20000 from 256 KiB image (VL817 hub ignored)".into()
+            } else {
+                format!(
+                    "32 KiB primary PD @0x20000 from 256 KiB image (fallback @0x28000 is {}; VL817 hub ignored)",
+                    fmt_quad(fb_info.fwver)
+                )
+            };
+            Ok((primary.to_vec(), info, src))
+        }
+        n => Err(err(format!(
+            "PD image must be 32 KiB (0x8000) or 256 KiB combined Share-SPI image (0x40000), got {n} bytes"
+        ))),
+    }
 }
 
 /// VL817 BCD version from the full flash image (§4.1).
@@ -295,32 +353,17 @@ fn verify_topology() -> Result<UsbDev> {
 }
 
 // ---------------------------------------------------------------------------
-// Device access (read-only)
+// Device access (mockable vendor control transport + write authorization)
 // ---------------------------------------------------------------------------
 
-pub struct Hub {
-    dev: nusb::Device,
+pub trait HubIo {
+    fn ctrl_in(&self, request: u8, value: u16, index: u16, length: u16) -> io::Result<Vec<u8>>;
+    fn ctrl_out(&self, request: u8, value: u16, index: u16, data: &[u8]) -> io::Result<()>;
 }
 
-impl Hub {
-    pub fn open() -> Result<Hub> {
-        let target = verify_topology()?;
-        let di: DeviceInfo = nusb::list_devices()
-            .wait()?
-            .find(|d| d.busnum() == target.busnum && d.device_address() == target.devnum)
-            .ok_or_else(|| err("VL817 USB3 device disappeared"))?;
-        let hub = Hub { dev: di.open().wait()? };
-        let a = hub.reg_read(0xF88E)?;
-        let b = hub.reg_read(0xF88F)?;
-        if a != 0x38 || b != 0x35 {
-            return Err(err(format!("chip ID {a:#04x}/{b:#04x} != 38/35 — not the monitor's VL817")).into());
-        }
-        Ok(hub)
-    }
-
+impl HubIo for nusb::Device {
     fn ctrl_in(&self, request: u8, value: u16, index: u16, length: u16) -> io::Result<Vec<u8>> {
         let v = self
-            .dev
             .control_in(
                 ControlIn {
                     control_type: ControlType::Vendor,
@@ -333,25 +376,79 @@ impl Hub {
                 CTRL_TIMEOUT,
             )
             .wait()
-            .map_err(|e| err(format!("USB control transfer: {e}")))?;
+            .map_err(|e| err(format!("USB control IN: {e}")))?;
         if v.len() != length as usize {
             return Err(err(format!("short control read: {} != {length}", v.len())));
         }
         Ok(v)
     }
 
+    fn ctrl_out(&self, request: u8, value: u16, index: u16, data: &[u8]) -> io::Result<()> {
+        self.control_out(
+            ControlOut {
+                control_type: ControlType::Vendor,
+                recipient: Recipient::Device,
+                request,
+                value,
+                index,
+                data,
+            },
+            CTRL_TIMEOUT,
+        )
+        .wait()
+        .map_err(|e| err(format!("USB control OUT: {e}")))
+    }
+}
+
+/// Private capability token required for all Share-SPI write/erase methods.
+pub(crate) struct PdWriteAuth(());
+
+pub struct Hub<T: HubIo = nusb::Device> {
+    io: T,
+}
+
+impl Hub<nusb::Device> {
+    pub fn open() -> Result<Hub<nusb::Device>> {
+        let target = verify_topology()?;
+        let di: DeviceInfo = nusb::list_devices()
+            .wait()?
+            .find(|d| d.busnum() == target.busnum && d.device_address() == target.devnum)
+            .ok_or_else(|| err("VL817 USB3 device disappeared"))?;
+        let hub = Hub { io: di.open().wait()? };
+        hub.verify_chip_id()?;
+        Ok(hub)
+    }
+}
+
+impl<T: HubIo> Hub<T> {
+    #[cfg(test)]
+    pub(crate) fn from_io(io: T) -> Self {
+        Self { io }
+    }
+
+    pub fn verify_chip_id(&self) -> io::Result<(u8, u8)> {
+        let a = self.reg_read(0xF88E)?;
+        let b = self.reg_read(0xF88F)?;
+        if a != 0x38 || b != 0x35 {
+            return Err(err(format!(
+                "chip ID {a:#04x}/{b:#04x} != 38/35 — not the monitor's VL817"
+            )));
+        }
+        Ok((a, b))
+    }
+
     pub fn reg_read(&self, r: u16) -> io::Result<u8> {
-        Ok(self.ctrl_in((r >> 8) as u8, r & 0xFF, 0, 1)?[0])
+        Ok(self.io.ctrl_in((r >> 8) as u8, r & 0xFF, 0, 1)?[0])
     }
 
     pub fn rdsr(&self) -> io::Result<u8> {
-        Ok(self.ctrl_in(0xC1, 0x0005, 0, 1)?[0])
+        Ok(self.io.ctrl_in(0xC1, 0x0005, 0, 1)?[0])
     }
 
     /// SPI Read Flash ID (`RDID`, 0x9F, wLength=4 per docs/usb-c-hub/protocol.md §5.1).
     pub fn jedec(&self) -> io::Result<Vec<u8>> {
         let (v, i) = spi_addr(0, 0x9F);
-        self.ctrl_in(0xC4, v, i, 4)
+        self.io.ctrl_in(0xC4, v, i, 4)
     }
 
     pub fn spi_read(&self, addr: u32, len: u8) -> io::Result<Vec<u8>> {
@@ -359,7 +456,21 @@ impl Hub {
             return Err(err("SPI read out of bounds"));
         }
         let (v, i) = spi_addr(addr, 0x03);
-        self.ctrl_in(0xC4, v, i, len as u16)
+        self.io.ctrl_in(0xC4, v, i, len as u16)
+    }
+
+    pub fn read_range(&self, base: u32, len: usize) -> io::Result<Vec<u8>> {
+        if len == 0 || base as usize + len > FLASH_SIZE as usize {
+            return Err(err("SPI read_range out of bounds"));
+        }
+        let mut out = Vec::with_capacity(len);
+        let mut off = 0usize;
+        while off < len {
+            let chunk = (len - off).min(64) as u8;
+            out.extend_from_slice(&self.spi_read(base + off as u32, chunk)?);
+            off += chunk as usize;
+        }
+        Ok(out)
     }
 
     pub fn read_full(&self) -> io::Result<Vec<u8>> {
@@ -371,6 +482,86 @@ impl Hub {
         }
         pb.finish_and_clear();
         Ok(out)
+    }
+
+    // --- Gated primary-PD write primitives (§5.2) ----------------------------
+    // Chip erase (0xC7) and hub soft replug (0xF6) are intentionally omitted.
+
+    fn spi_wren(&self, _auth: &PdWriteAuth) -> io::Result<()> {
+        self.io.ctrl_out(0xD1, 0x0006, 0x0000, &[])
+    }
+
+    fn spi_wrsr_zero(&self, _auth: &PdWriteAuth) -> io::Result<()> {
+        self.io.ctrl_out(0xD1, 0x0001, 0x0000, &[0x00])?;
+        sleep_hw(Duration::from_millis(100));
+        Ok(())
+    }
+
+    fn wait_spi_idle(&self) -> io::Result<()> {
+        let mut idle = 0u32;
+        for _ in 0..40 {
+            if (self.rdsr()? & 0x03) == 0 {
+                idle += 1;
+                if idle >= 2 {
+                    return Ok(());
+                }
+            } else {
+                idle = 0;
+            }
+            sleep_hw(Duration::from_millis(500));
+        }
+        Err(err("timed out waiting for Share-SPI flash idle (RDSR & 0x03 == 0)"))
+    }
+
+    /// Erase one 4 KiB sector inside `0x20000..0x27FFF`, poll idle twice, and
+    /// read back all 4,096 bytes confirming every byte is `0xFF` (§5.3 step 4).
+    pub(crate) fn spi_erase_sector(&self, auth: &PdWriteAuth, addr: u32) -> io::Result<()> {
+        if !addr.is_multiple_of(SECTOR_SIZE) {
+            return Err(err(format!("sector erase address {addr:#07x} is not 4 KiB aligned")));
+        }
+        check_pd_write_range(addr, SECTOR_SIZE)?;
+        self.spi_wren(auth)?;
+        self.spi_wrsr_zero(auth)?;
+        self.spi_wren(auth)?;
+        let (v, i) = spi_addr(addr, 0x20);
+        self.io.ctrl_out(0xD4, v, i, &[])?;
+        self.wait_spi_idle()?;
+        let rb = self.read_range(addr, SECTOR_SIZE as usize)?;
+        if rb.iter().any(|&b| b != 0xFF) {
+            return Err(err(format!("sector {addr:#07x} not fully erased to 0xFF")));
+        }
+        Ok(())
+    }
+
+    /// Program one 1..64 B chunk inside `0x20000..0x27FFF` (no 256 B page wrap),
+    /// sleep 2 ms, read back immediately, and byte-compare (§5.2 & §5.3 step 5).
+    pub(crate) fn spi_program_chunk(
+        &self,
+        auth: &PdWriteAuth,
+        addr: u32,
+        data: &[u8],
+    ) -> io::Result<()> {
+        if data.is_empty() || data.len() > 64 {
+            return Err(err("SPI page program chunk must be 1..=64 bytes"));
+        }
+        check_pd_write_range(addr, data.len() as u32)?;
+        if addr / 256 != (addr + data.len() as u32 - 1) / 256 {
+            return Err(err(format!(
+                "SPI chunk at {addr:#07x} ({} B) crosses a 256 B page boundary",
+                data.len()
+            )));
+        }
+        self.spi_wren(auth)?;
+        let (v, i) = spi_addr(addr, 0x02);
+        self.io.ctrl_out(0xD4, v, i, data)?;
+        sleep_hw(Duration::from_millis(2));
+        let rb = self.spi_read(addr, data.len() as u8)?;
+        if rb != data {
+            return Err(err(format!(
+                "SPI read-back mismatch at {addr:#07x} after page program"
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -384,27 +575,23 @@ fn fmt_quad(v: u32) -> String {
     )
 }
 
-pub fn backup(out: &Path) -> Result<()> {
+fn backup_with_hub<T: HubIo>(hub: &Hub<T>, out: &Path) -> Result<(Vec<u8>, Sidecar)> {
     let sidecar_path = util::append_ext(out, ".json");
     for p in [out, &sidecar_path] {
         if p.exists() {
             return Err(err(format!("refusing to overwrite existing {}", p.display())).into());
         }
     }
-    let _lock = hidraw::session_lock()?;
-    let sp = ui::spinner("Verifying VL817 USB topology & SPI flash identity…");
-    let hub = Hub::open()?;
+    let sp = ui::spinner("Verifying VL817 SPI flash identity & status…");
     let rdsr = hub.rdsr()?;
     if rdsr & 0x03 != 0 {
-        sp.finish_and_clear();
         return Err(err(format!("SPI status {rdsr:#04x} busy — another operation in progress?")).into());
     }
     let jedec = hub.jedec()?;
     if jedec[..2] != [0xC8, 0x40] {
-        sp.finish_and_clear();
         return Err(err(format!("SPI JEDEC {:02x?} != GD25Q20C prefix C8 40", jedec)).into());
     }
-    sp.finish_and_clear();
+    sp.finish();
     let dump = hub.read_full()?;
     let mut checks = validate_dump(&dump)?;
     checks["chip_id"] = serde_json::json!([0x38, 0x35]);
@@ -431,10 +618,26 @@ pub fn backup(out: &Path) -> Result<()> {
         ],
     );
     if validated {
-        Ok(())
+        Ok((dump, sidecar))
     } else {
         Err(err("backup saved but validation FAILED — see sidecar; do not authorize writes").into())
     }
+}
+
+pub fn backup(out: Option<&Path>) -> Result<()> {
+    let out = out.map(Path::to_path_buf).unwrap_or_else(default_backup_path);
+    let sidecar_path = util::append_ext(&out, ".json");
+    for p in [&out, &sidecar_path] {
+        if p.exists() {
+            return Err(err(format!("refusing to overwrite existing {}", p.display())).into());
+        }
+    }
+    let _lock = hidraw::session_lock()?;
+    let sp = ui::spinner("Verifying VL817 USB topology…");
+    let hub = Hub::open()?;
+    sp.finish();
+    backup_with_hub(&hub, &out)?;
+    Ok(())
 }
 
 pub fn info() -> Result<()> {
@@ -455,7 +658,7 @@ pub fn info() -> Result<()> {
         }
         pd_slots.push((name, base, pd_info(&slot)?));
     }
-    sp.finish_and_clear();
+    sp.finish();
 
     let crc_badge = |ok: bool| if ok { ui::badge_ok("CRC") } else { ui::badge_err("CRC") };
     let mut rows = vec![
@@ -489,22 +692,220 @@ pub fn info() -> Result<()> {
         ));
     }
     ui::card("VL817 + VL103R · USB-C Hub & PD", &rows);
-    ui::note("VL103R PD updates are handled by fwupd (VIA Labs plugin); take a verified `msiflash hub backup` first");
+    ui::note("Update primary PD slot (0x20000..0x27FFF) with `msiflash hub flash <image>` (auto-backs up first)");
     Ok(())
 }
 
 pub fn check_image(path: &Path) -> Result<()> {
-    let img = fs::read(path)?;
-    let p = validate_pd_image(&img)?;
+    let raw = fs::read(path)?;
+    let (payload, p, src) = load_pd_payload(&raw)?;
     ui::card(
         "VL103R · PD Image Validation",
         &[
             ("File", ui::bold(path.display())),
-            ("Size", format!("{} bytes (32 KiB)", ui::commas(img.len()))),
+            ("Source", src),
+            ("Payload", format!("{} bytes (32 KiB)", ui::commas(payload.len()))),
             ("Version", ui::accent(fmt_quad(p.fwver))),
             ("VID:PID", format!("{:04x}:{:04x}", p.vid, p.pid)),
             ("CRC-16/USB", format!("{:#06x}  {}", p.crc_calc, ui::badge_ok("matches stored"))),
             ("Board Tag", ui::badge_ok("present")),
+        ],
+    );
+    Ok(())
+}
+
+pub(crate) struct PdFlashOutcome {
+    pub prev_primary: Option<u32>,
+    pub new_primary: PdInfo,
+    pub fallback_ver: u32,
+}
+
+/// Core §5.3 VL103R primary-slot update sequence over any `HubIo` (separated so
+/// offline mock tests exercise the exact erase/chunk-order/verify/fence logic).
+pub(crate) fn flash_pd_session<T: HubIo>(
+    hub: &Hub<T>,
+    payload: &[u8],
+    auth: &PdWriteAuth,
+) -> io::Result<PdFlashOutcome> {
+    let target_meta = validate_pd_image(payload)?;
+
+    let sp = ui::spinner("Verifying VL817 chip ID, GD25Q20C flash & Copy B fallback…");
+    hub.verify_chip_id()?;
+    let rdsr = hub.rdsr()?;
+    if rdsr & 0x03 != 0 {
+        return Err(err(format!("SPI status {rdsr:#04x} busy — another operation in progress?")));
+    }
+    let jedec = hub.jedec()?;
+    if jedec[..2] != [0xC8, 0x40] {
+        return Err(err(format!("SPI JEDEC {:02x?} != GD25Q20C prefix C8 40", jedec)));
+    }
+    // Step 2: Copy B fallback (0x28000..0x2FFFF) must be valid before any erase.
+    let fallback_before = hub.read_range(PD_FALLBACK, PD_SLOT_SIZE)?;
+    let fallback_info = validate_pd_image(&fallback_before).map_err(|e| {
+        err(format!(
+            "live Copy B fallback @0x28000 failed validation ({e}) — refusing primary-slot erase"
+        ))
+    })?;
+    let primary_before = hub.read_range(PD_PRIMARY, PD_SLOT_SIZE)?;
+    let prev_primary = pd_info(&primary_before).ok().filter(|p| p.crc_ok).map(|p| p.fwver);
+    // Snapshot VL817 hub region (0x00000..0x1FFFF) for post-write invariance check.
+    let hub_before = hub.read_range(HUB_REGION.0, (HUB_REGION.1 - HUB_REGION.0) as usize)?;
+    sp.finish();
+
+    // Step 4: erase eight 4 KiB sectors across 0x20000..0x27FFF.
+    let pb_e = ui::steps_bar(8, "Erase PD");
+    let erase_res = (|| -> io::Result<()> {
+        for s in 0..8u32 {
+            let addr = PD_PRIMARY + s * SECTOR_SIZE;
+            pb_e.set_message(format!("sector {addr:#07x}"));
+            hub.spi_erase_sector(auth, addr)?;
+            pb_e.inc(1);
+        }
+        Ok(())
+    })();
+    pb_e.finish_and_clear();
+    erase_res?;
+
+    // Step 5: program 512 x 64 B chunks — chunks 1..511 FIRST, chunk 0 LAST.
+    let pb_w = ui::bytes_bar(PD_SLOT_SIZE as u64, "Write PD");
+    let write_res = (|| -> io::Result<()> {
+        for idx in (1..512usize).chain(std::iter::once(0usize)) {
+            let off = idx * 64;
+            hub.spi_program_chunk(auth, PD_PRIMARY + off as u32, &payload[off..off + 64])?;
+            pb_w.inc(64);
+        }
+        Ok(())
+    })();
+    pb_w.finish_and_clear();
+    write_res?;
+
+    // Step 7: full post-write verification of primary PD, VL817 hub, and Copy B fallback.
+    let sp_v = ui::spinner("Verifying primary PD slot & confirming VL817 hub / fallback untouched…");
+    let primary_after = hub.read_range(PD_PRIMARY, PD_SLOT_SIZE)?;
+    if primary_after != payload {
+        return Err(err("post-write primary PD slot read-back differs from payload"));
+    }
+    let new_primary = validate_pd_image(&primary_after)?;
+    if new_primary.fwver != target_meta.fwver || new_primary.crc_calc != target_meta.crc_calc {
+        return Err(err("post-write primary PD metadata/CRC mismatch"));
+    }
+    let hub_after = hub.read_range(HUB_REGION.0, (HUB_REGION.1 - HUB_REGION.0) as usize)?;
+    if hub_after != hub_before {
+        return Err(err("CRITICAL: VL817 hub region 0x00000..0x1FFFF changed unexpectedly"));
+    }
+    let fallback_after = hub.read_range(PD_FALLBACK, PD_SLOT_SIZE)?;
+    if fallback_after != fallback_before {
+        return Err(err("CRITICAL: Copy B fallback 0x28000..0x2FFFF changed unexpectedly"));
+    }
+    sp_v.finish();
+
+    Ok(PdFlashOutcome {
+        prev_primary,
+        new_primary,
+        fallback_ver: fallback_info.fwver,
+    })
+}
+
+fn default_backup_path() -> PathBuf {
+    util::default_backup_path("vl103r_backup", &[".json"])
+}
+
+fn verify_existing_backup(backup_path: &Path) -> Result<()> {
+    let backup = fs::read(backup_path)?;
+    if backup.len() != FLASH_SIZE as usize {
+        return Err(err("backup must be a 256 KiB Share-SPI dump").into());
+    }
+    let sidecar_path = util::append_ext(backup_path, ".json");
+    let sidecar: Sidecar = serde_json::from_slice(&fs::read(&sidecar_path).map_err(|e| {
+        err(format!(
+            "verified backup sidecar {} missing ({e}) — run `msiflash hub backup` or omit --backup to auto-save one",
+            sidecar_path.display()
+        ))
+    })?)?;
+    if !sidecar.validated || sidecar.sha256 != util::sha256_hex(&backup) {
+        return Err(err("backup sidecar is not validated or SHA-256 does not match").into());
+    }
+    if !dump_validated(&validate_dump(&backup)?) {
+        return Err(err("backup dump failed structural/CRC validation").into());
+    }
+    Ok(())
+}
+
+pub fn flash_pd(image_path: &Path, backup_opt: Option<&Path>, yes: bool) -> Result<()> {
+    // Offline gate 1: validated 32 KiB PD payload (standalone or 256 KiB image).
+    let raw = fs::read(image_path)?;
+    let (payload, meta, src) = load_pd_payload(&raw)?;
+    let payload_sha = util::sha256_hex(&payload);
+
+    // Offline gate 2: reuse existing verified backup, or plan a fresh auto-backup.
+    let (backup_path, take_backup, backup_row) = match backup_opt {
+        Some(p) if p.exists() => {
+            verify_existing_backup(p)?;
+            (
+                p.to_path_buf(),
+                false,
+                format!("{}  {}", p.display(), ui::badge_ok("existing verified")),
+            )
+        }
+        Some(p) => {
+            if util::append_ext(p, ".json").exists() {
+                return Err(err(format!(
+                    "refusing to overwrite existing sidecar {}",
+                    util::append_ext(p, ".json").display()
+                ))
+                .into());
+            }
+            (
+                p.to_path_buf(),
+                true,
+                format!("{}  (will save verified 256 KiB dump first)", p.display()),
+            )
+        }
+        None => {
+            let p = default_backup_path();
+            (
+                p.clone(),
+                true,
+                format!("{}  (will auto-save verified 256 KiB dump first)", p.display()),
+            )
+        }
+    };
+
+    ui::confirm_card(
+        yes,
+        "FLASH",
+        "Gated Operation · VL103R USB-C PD Flash",
+        &[
+            ("Image", format!("{}  ({})", ui::bold(image_path.display()), src)),
+            ("Payload", format!("{}  ·  CRC {:#06x}  {}", ui::accent(fmt_quad(meta.fwver)), meta.crc_calc, ui::badge_ok("valid"))),
+            ("SHA-256", payload_sha),
+            ("Target", "0x20000..0x27FFF primary PD slot ONLY (VL817 hub & Copy B fallback untouched)".into()),
+            ("Backup", backup_row),
+            ("Reload", "Full AC power cycle required afterwards (no USB soft replug 0xF6)".into()),
+        ],
+    )?;
+
+    let _lock = hidraw::session_lock()?;
+    let sp_open = ui::spinner("Verifying VL817 USB topology & chip ID…");
+    let hub = Hub::open()?;
+    sp_open.finish();
+    if take_backup {
+        backup_with_hub(&hub, &backup_path)?;
+    }
+    let out = flash_pd_session(&hub, &payload, &PdWriteAuth(()))?;
+    let prev = out
+        .prev_primary
+        .map(fmt_quad)
+        .unwrap_or_else(|| "unknown".into());
+    ui::card(
+        "VL103R · USB-C PD Flash Complete",
+        &[
+            ("Primary PD", format!("{prev}  ->  {}", ui::accent(fmt_quad(out.new_primary.fwver)))),
+            ("CRC-16/USB", format!("{:#06x}  {}", out.new_primary.crc_calc, ui::badge_ok("verified byte-for-byte"))),
+            ("VL817 Hub", ui::badge_ok("0x00000..0x1FFFF unchanged (0 byte diffs)")),
+            ("Fallback PD", ui::badge_ok(&format!("0x28000..0x2FFFF unchanged ({})", fmt_quad(out.fallback_ver)))),
+            ("Backup", backup_path.display().to_string()),
+            ("Next Step", "Perform a full AC power cycle of the monitor so VL103R reloads from 0x20000".into()),
         ],
     );
     Ok(())
@@ -547,6 +948,248 @@ mod tests {
         // Removing the peer symlink must refuse rather than fall back to unrelated hub
         fs::remove_file(hub2.join("port/peer/device")).unwrap();
         assert!(verify_topology_in(&tmp).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    // --- Offline mock GD25Q20C + VL817 Share-SPI simulator -------------------
+
+    struct MockHub {
+        flash: std::cell::RefCell<Vec<u8>>,
+        wel: std::cell::Cell<bool>,
+        ops: std::cell::RefCell<Vec<(u8, u16, u16, usize)>>,
+        prog_addrs: std::cell::RefCell<Vec<u32>>,
+        corrupt_chunk_addr: Option<u32>,
+    }
+
+    impl MockHub {
+        fn new(flash: Vec<u8>) -> Self {
+            assert_eq!(flash.len(), FLASH_SIZE as usize);
+            Self {
+                flash: std::cell::RefCell::new(flash),
+                wel: std::cell::Cell::new(false),
+                ops: std::cell::RefCell::new(Vec::new()),
+                prog_addrs: std::cell::RefCell::new(Vec::new()),
+                corrupt_chunk_addr: None,
+            }
+        }
+
+        fn decode_addr(value: u16, index: u16) -> u32 {
+            (((value & 0xFF00) as u32) << 8)
+                | (((index & 0x00FF) as u32) << 8)
+                | (((index & 0xFF00) as u32) >> 8)
+        }
+    }
+
+    impl HubIo for MockHub {
+        fn ctrl_in(&self, req: u8, val: u16, idx: u16, len: u16) -> io::Result<Vec<u8>> {
+            match (req, val, idx, len) {
+                (0xF8, 0x8E, 0, 1) => Ok(vec![0x38]),
+                (0xF8, 0x8F, 0, 1) => Ok(vec![0x35]),
+                (0xC1, 0x0005, 0, 1) => Ok(vec![if self.wel.get() { 0x02 } else { 0x00 }]),
+                (0xC4, 0x009F, 0, 4) => Ok(vec![0xC8, 0x40, 0x12, 0x00]),
+                (0xC4, v, i, l) if (v & 0xFF) == 0x03 => {
+                    let a = Self::decode_addr(v, i) as usize;
+                    Ok(self.flash.borrow()[a..a + l as usize].to_vec())
+                }
+                _ => Err(err(format!("unexpected ctrl_in {req:#x} {val:#x} {idx:#x} {len}"))),
+            }
+        }
+
+        fn ctrl_out(&self, req: u8, val: u16, idx: u16, data: &[u8]) -> io::Result<()> {
+            self.ops.borrow_mut().push((req, val, idx, data.len()));
+            assert_ne!(req, 0xF6, "hub soft replug 0xF6 must never be emitted");
+            match (req, val, idx) {
+                (0xD1, 0x0006, 0) => {
+                    self.wel.set(true);
+                    Ok(())
+                }
+                (0xD1, 0x0001, 0) => {
+                    assert!(self.wel.get(), "WRSR requires prior WREN");
+                    assert_eq!(data, &[0x00]);
+                    self.wel.set(false);
+                    Ok(())
+                }
+                (0xD4, v, i) if (v & 0xFF) == 0x20 => {
+                    assert!(self.wel.get(), "SE 0x20 requires prior WREN");
+                    let a = Self::decode_addr(v, i);
+                    assert!(a >= PD_PRIMARY && a + SECTOR_SIZE <= PD_PRIMARY + PD_SLOT_SIZE as u32);
+                    self.flash.borrow_mut()[a as usize..(a + SECTOR_SIZE) as usize].fill(0xFF);
+                    self.wel.set(false);
+                    Ok(())
+                }
+                (0xD4, v, i) if (v & 0xFF) == 0x02 => {
+                    assert!(self.wel.get(), "PP 0x02 requires prior WREN");
+                    let a = Self::decode_addr(v, i);
+                    assert!(a >= PD_PRIMARY && a + data.len() as u32 <= PD_PRIMARY + PD_SLOT_SIZE as u32);
+                    self.prog_addrs.borrow_mut().push(a);
+                    let mut f = self.flash.borrow_mut();
+                    for (k, &b) in data.iter().enumerate() {
+                        // Real NOR flash can only clear 1 -> 0 bits.
+                        f[a as usize + k] &= b;
+                    }
+                    if self.corrupt_chunk_addr == Some(a) {
+                        f[a as usize] ^= 0xFF;
+                    }
+                    self.wel.set(false);
+                    Ok(())
+                }
+                _ => Err(err(format!("unexpected ctrl_out {req:#x} {val:#x} {idx:#x}"))),
+            }
+        }
+    }
+
+    fn make_valid_pd(fwver: u32, fill: u8) -> Vec<u8> {
+        let mut s = vec![fill; PD_SLOT_SIZE];
+        s[0x1003..0x1007].copy_from_slice(&fwver.to_be_bytes());
+        s[0x1007..0x1009].copy_from_slice(&0x2109u16.to_le_bytes());
+        s[0x1009..0x100B].copy_from_slice(&0x0103u16.to_le_bytes());
+        s[0x2000..0x2000 + BOARD_TAG.len()].copy_from_slice(BOARD_TAG);
+        let crc = CRC16USB.checksum(&s[..0x7FFE]);
+        s[0x7FFE..0x8000].copy_from_slice(&crc.to_le_bytes());
+        s
+    }
+
+    fn make_full_flash(pd_a: &[u8], pd_b: &[u8]) -> Vec<u8> {
+        let mut f = vec![0xFFu8; FLASH_SIZE as usize];
+        // Minimal valid HD1 @0x00000 and HD2 @0x01000 pointing to identical hub copies
+        let mk_hdr = |addr: u32, prev: u8, next: u8| {
+            let mut h = [0u8; 32];
+            h[0..2].copy_from_slice(&0x0538u16.to_be_bytes());
+            h[2] = 0x30;
+            h[4..6].copy_from_slice(&(addr as u16).to_be_bytes());
+            h[6..8].copy_from_slice(&0x0100u16.to_be_bytes());
+            h[0x0C] = (addr >> 16) as u8;
+            h[0x1C] = prev;
+            h[0x1D] = next;
+            h[0x1E] = 0x02;
+            h[31] = CRC8.checksum(&h[..31]);
+            h
+        };
+        f[0..32].copy_from_slice(&mk_hdr(0x02000, 0xFF, 0x80));
+        f[0x1000..0x1020].copy_from_slice(&mk_hdr(0x10000, 0x00, 0xFF));
+        for k in 0..0x0100 {
+            f[0x02000 + k] = (k & 0xFF) as u8;
+            f[0x10000 + k] = (k & 0xFF) as u8;
+        }
+        f[PD_PRIMARY as usize..PD_PRIMARY as usize + PD_SLOT_SIZE].copy_from_slice(pd_a);
+        f[PD_FALLBACK as usize..PD_FALLBACK as usize + PD_SLOT_SIZE].copy_from_slice(pd_b);
+        f
+    }
+
+    #[test]
+    fn pd_write_fence_blocks_hub_fallback_and_unused() {
+        let pd = make_valid_pd(0x0A970621, 0xA5);
+        let mock = MockHub::new(make_full_flash(&pd, &pd));
+        let hub = Hub::from_io(mock);
+        let auth = PdWriteAuth(());
+        for bad_sector in [0x00000, 0x01000, 0x10000, 0x1F000, 0x28000, 0x30000, 0x20100] {
+            assert!(hub.spi_erase_sector(&auth, bad_sector).is_err());
+        }
+        for bad_chunk in [0x00000, 0x1FFFC, 0x1FFC0, 0x28000, 0x30000, 0x200E0] {
+            assert!(hub.spi_program_chunk(&auth, bad_chunk, &[0x55; 64]).is_err());
+        }
+        assert!(hub.io.ops.borrow().is_empty(), "blocked addresses must emit zero USB transfers");
+    }
+
+    #[test]
+    fn load_pd_payload_accepts_32k_and_256k_and_refuses_bad() {
+        let pd_new = make_valid_pd(0x0A970721, 0x5A);
+        let pd_old = make_valid_pd(0x0A970621, 0xA5);
+        let (p32, info32, _) = load_pd_payload(&pd_new).unwrap();
+        assert_eq!(p32, pd_new);
+        assert_eq!(info32.fwver, 0x0A970721);
+
+        let full = make_full_flash(&pd_new, &pd_new);
+        let (p256, info256, _) = load_pd_payload(&full).unwrap();
+        assert_eq!(p256, pd_new);
+        assert_eq!(info256.fwver, 0x0A970721);
+
+        // Distinct valid primary & fallback slots (e.g. post-update backup) are accepted
+        // and extract primary @0x20000 while reporting the fallback version.
+        let post_update = make_full_flash(&pd_new, &pd_old);
+        let (p_pu, info_pu, src_pu) = load_pd_payload(&post_update).unwrap();
+        assert_eq!(p_pu, pd_new);
+        assert_eq!(info_pu.fwver, 0x0A970721);
+        assert!(src_pu.contains("10.151.6.33"));
+        // Corrupt fallback slot inside a 256 KiB image is still refused
+        let mut bad_fb = pd_old.clone();
+        bad_fb[0x7FFE] ^= 0xFF;
+        assert!(load_pd_payload(&make_full_flash(&pd_new, &bad_fb)).is_err());
+        // Wrong size refused
+        assert!(load_pd_payload(&[0xFF; 1024]).is_err());
+    }
+
+    #[test]
+    fn flash_pd_session_happy_path_chunk0_last_and_zero_hub_diffs() {
+        let pd_old = make_valid_pd(0x0A970621, 0xA5);
+        let pd_new = make_valid_pd(0x0A970721, 0x5A);
+        let orig_flash = make_full_flash(&pd_old, &pd_old);
+        let mock = MockHub::new(orig_flash.clone());
+        let hub = Hub::from_io(mock);
+
+        let out = flash_pd_session(&hub, &pd_new, &PdWriteAuth(())).unwrap();
+        assert_eq!(out.prev_primary, Some(0x0A970621));
+        assert_eq!(out.new_primary.fwver, 0x0A970721);
+        assert_eq!(out.fallback_ver, 0x0A970621);
+
+        let addrs = hub.io.prog_addrs.borrow();
+        assert_eq!(addrs.len(), 512);
+        assert_eq!(addrs[0], PD_PRIMARY + 64, "chunk 1 must be programmed first");
+        assert_eq!(*addrs.last().unwrap(), PD_PRIMARY, "chunk 0 must be programmed last");
+
+        let final_flash = hub.io.flash.borrow();
+        assert_eq!(&final_flash[..0x20000], &orig_flash[..0x20000], "VL817 hub must be untouched");
+        assert_eq!(&final_flash[0x20000..0x28000], &pd_new[..], "primary PD must match new image");
+        assert_eq!(&final_flash[0x28000..], &orig_flash[0x28000..], "fallback + unused must be untouched");
+    }
+
+    #[test]
+    fn flash_pd_session_refuses_corrupt_fallback_without_any_writes() {
+        let pd_old = make_valid_pd(0x0A970621, 0xA5);
+        let pd_new = make_valid_pd(0x0A970721, 0x5A);
+        let mut corrupt_fb = pd_old.clone();
+        corrupt_fb[0x7FFE] ^= 0xFF;
+        let hub = Hub::from_io(MockHub::new(make_full_flash(&pd_old, &corrupt_fb)));
+
+        assert!(flash_pd_session(&hub, &pd_new, &PdWriteAuth(())).is_err());
+        assert!(hub.io.ops.borrow().is_empty(), "must abort before any erase/write when fallback is invalid");
+    }
+
+    #[test]
+    fn flash_pd_session_aborts_on_chunk_readback_mismatch_before_chunk0() {
+        let pd_old = make_valid_pd(0x0A970621, 0xA5);
+        let pd_new = make_valid_pd(0x0A970721, 0x5A);
+        let mut mock = MockHub::new(make_full_flash(&pd_old, &pd_old));
+        mock.corrupt_chunk_addr = Some(PD_PRIMARY + 5 * 64);
+        let hub = Hub::from_io(mock);
+
+        assert!(flash_pd_session(&hub, &pd_new, &PdWriteAuth(())).is_err());
+        assert!(
+            !hub.io.prog_addrs.borrow().contains(&PD_PRIMARY),
+            "chunk 0 must never be written after an earlier chunk verification failure"
+        );
+    }
+
+    #[test]
+    fn default_backup_path_formats_utc_and_avoids_collisions() {
+        let tmp = std::env::temp_dir().join(format!("msiflash-bak-name-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        // 2026-12-25 04:05:06 UTC == 1798171506
+        let p0 = util::default_backup_path_in(&tmp, "vl103r_backup", 1_798_171_506, &[".json"]);
+        assert_eq!(p0.file_name().unwrap(), "vl103r_backup_20261225_040506Z.bin");
+        fs::write(&p0, b"").unwrap();
+        let p1 = util::default_backup_path_in(&tmp, "vl103r_backup", 1_798_171_506, &[".json"]);
+        assert_eq!(p1.file_name().unwrap(), "vl103r_backup_20261225_040506Z_1.bin");
+        // Colliding only on a sidecar (.json or .edid) also advances suffix
+        fs::write(util::append_ext(&p1, ".json"), b"").unwrap();
+        let p2 = util::default_backup_path_in(&tmp, "vl103r_backup", 1_798_171_506, &[".json"]);
+        assert_eq!(p2.file_name().unwrap(), "vl103r_backup_20261225_040506Z_2.bin");
+        let s0 = util::default_backup_path_in(&tmp, "scaler_backup", 1_798_171_506, &[".json", ".edid"]);
+        assert_eq!(s0.file_name().unwrap(), "scaler_backup_20261225_040506Z.bin");
+        fs::write(util::append_ext(&s0, ".edid"), b"").unwrap();
+        let s1 = util::default_backup_path_in(&tmp, "scaler_backup", 1_798_171_506, &[".json", ".edid"]);
+        assert_eq!(s1.file_name().unwrap(), "scaler_backup_20261225_040506Z_1.bin");
         let _ = fs::remove_dir_all(&tmp);
     }
 }

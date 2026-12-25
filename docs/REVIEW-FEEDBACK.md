@@ -157,3 +157,62 @@ safety/recovery bugs, and the Linux transport and performance items.
 - Advise running long scaler backups/flashes under
   `systemd-inhibit --what=sleep:idle` (or acquire an inhibitor) so the host
   does not suspend mid-flash.
+
+---
+
+## Round 2 Follow-up (v0.2 review + answers to RE questions a/b/c)
+
+### Code review of updated `msiflash`
+
+All 11 Round 1 review items are cleanly resolved (`56/56` tests pass, 0
+`clippy` warnings):
+- `hidraw.rs`: full HID 1.11 item walker (`descriptor_has_report_ids`),
+  `bInterfaceNumber == 0`, `wait_and_open` udev retry loop, `EINTR`/no-slice
+  report write, `$XDG_RUNTIME_DIR` lockfile.
+- `hub.rs`: Linux sysfs `port/peer/device` companion resolution, `wLength = 4`
+  on `RDID`, topology unit test.
+- `scaler.rs` / `scaler_ops.rs`: `sr_unprotect()` + `0x62 = 0x06`, `program_init`
+  before flag preservation, `#WP` restore `0x223B` before `0x109B`, full
+  `SR1/SR2/SR3` re-protect verification, error-path `exit_isp_nonreset()`,
+  per-bank read-back without redundant per-page reads, `append_ext()`,
+  post-reset `wait_live_edid()`, and end-to-end `flash_session` mock tests.
+- `mcu.rs`: automatic `0416:3F00` LDROM recovery mode, pre-write failure return
+  to APROM, `CMD_CONNECT` retries, 10 s continuation timeout.
+- Minor polish only: in `hub::info` (`src/hub.rs:442–458`), `mcu::ldrom_info`
+  (`src/mcu.rs:470–481`), and `mcu::flash` (`src/mcu.rs:585–596`), early `?`
+  errors skip `sp.finish_and_clear()`.
+
+### Answers to implementation team questions
+
+- **(a) Per-slot version in flash (live-confirmed, documented in
+  `docs/scaler/protocol.md` §2.3 + `docs/test-vectors.json`):**
+  Yes — fixed slot-relative offset **`+0x00F800`** inside bank 0 of every
+  56-bank slot (`((start_bank as u32) << 16) + 0xF800`: `0x02F800` Slot A,
+  `0x3AF800` Slot B, `0x00F800` in offline `.bin` payloads). It holds an
+  `0xFF`-delimited identity record: field 0 = 3-byte ASCII version (`"010"` /
+  `"021"`), field 1 = `0x02`, field 2 = model (`"MPG272UX OLED"`), field 3 =
+  panel (`"SDC QMC265AA01-D01"`), optional field 4 = model index (`0xAF` in
+  `FW.021`). Reading 48 bytes per slot identifies both active and inactive
+  slots (and lets `scaler flash` verify the candidate image's model and version
+  before touching flash).
+
+- **(b) Running version without entering ISP (live-confirmed, documented in
+  `docs/scaler/protocol.md` §4.2 + `docs/test-vectors.json`):**
+  Yes — send a 64-byte HID output report on `1462:3FA4` Interface 0 using
+  **Report ID `0x01`** (`[0x01] + b"58001<0\r" + zeros`): live reply is
+  `[0x01] + b"5b001<0021\r"` (`"021"` -> `FW.021`) with zero ISP halt and zero
+  display blanking. Companion read-only queries `5800140\r` (model index
+  `0xAF`), `5800150\r` (`"V21"`), and `58001?0\r` (length-prefixed panel
+  `"SDC QMC265AA01-D01"`) also work live. (`0x6A/0x6B` `CA 09` returns only
+  internal boot-table bytes `CA 09 01 01 02 ...` and `C9 02` is unsupported.)
+
+- **(c) Display behavior on `< 1 s` ISP halt (`FW.021`):**
+  A live read-only probe (`0x6F = 0x81` -> read `0x6666`/`0x6C66` + 48 B Slot A
+  + 48 B Slot B -> `0x6F &= 0x7F`) completed in **84.5 ms** halted in ISP
+  (`reg_6666 = 0x00`, `reg_6c66 = 0x00`, post-exit `0x6E` ACK = 1, DRM DP
+  status remained `connected`, EDID unchanged). Note that the earlier ~17 s
+  halt in v0.1.0 (reading 128 KiB of banks 0–1) was long enough to trip display
+  reset on exit; keeping ISP halt well under 1 s (reading only the 40 B table,
+  two 5 B flags, and two 48 B `+0xF800` headers = 146 B total) avoids long
+  halts, and using Report ID `0x01` `58001<0\r` + `CA 02`/`CA 04` allows a
+  zero-ISP status command with zero panel disruption.

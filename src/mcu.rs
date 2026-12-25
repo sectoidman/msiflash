@@ -253,9 +253,8 @@ impl<'a> Ldrom<'a> {
         payload.extend_from_slice(&(img.len() as u32).to_le_bytes());
         payload.extend_from_slice(&img[..48]);
         let sp = ui::spinner("Erasing APROM & writing first 48 B (up to 25 s)…");
-        let r0 = self.exchange(0xA0, &payload, ERASE_TIMEOUT);
-        sp.finish_and_clear();
-        r0?;
+        self.exchange(0xA0, &payload, ERASE_TIMEOUT)?;
+        sp.finish();
         let pb = ui::bytes_bar(img.len() as u64, "APROM");
         pb.set_position(48);
         let mut off = 48;
@@ -401,6 +400,32 @@ fn fmt_ver(v: u8) -> String {
     format!("V{}.{} ({v:#04x})", v >> 4, v & 0xF)
 }
 
+fn mcu_base_rows(b0: &B0Info, pdid: u32, ldrom_fwver: Option<u8>) -> Vec<(&'static str, String)> {
+    let pdid_str = if pdid == PDID_NUC1261SE4AE {
+        format!("{pdid:#010x}  {}", ui::badge_ok("NUC1261SE4AE"))
+    } else {
+        format!("{pdid:#010x}  {}", ui::badge_err("UNEXPECTED"))
+    };
+    let ldrom_str = match ldrom_fwver {
+        Some(v) if v != b0.ldrom_ver => format!(
+            "{v:#04x}  {}",
+            ui::badge_warn(&format!("APROM reported {:#04x}", b0.ldrom_ver))
+        ),
+        Some(v) => format!("{v:#04x}"),
+        None => format!("{:#04x}", b0.ldrom_ver),
+    };
+    vec![
+        ("APROM Version", ui::accent(fmt_ver(b0.aprom_ver))),
+        (
+            "Board Tag",
+            format!("{:#04x}{}", b0.board_tag, if b0.board_tag == 0x22 { "  (M22)" } else { "" }),
+        ),
+        ("LDROM Version", ldrom_str),
+        ("APROM Sum16", format!("{:#010x}", b0.aprom_checksum)),
+        ("PDID", pdid_str),
+    ]
+}
+
 pub fn info() -> Result<()> {
     let _lock = hidraw::session_lock()?;
     let dev = match hidraw::find(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS) {
@@ -417,24 +442,8 @@ pub fn info() -> Result<()> {
     let mut hid = Hidraw::open(&dev)?;
     let b0 = parse_b0(&aprom_query(&mut hid, 0xB0)?);
     let pdid = parse_b2(&aprom_query(&mut hid, 0xB2)?);
-    let pdid_str = if pdid == PDID_NUC1261SE4AE {
-        format!("{pdid:#010x}  {}", ui::badge_ok("NUC1261SE4AE"))
-    } else {
-        format!("{pdid:#010x}  {}", ui::badge_err("UNEXPECTED"))
-    };
-    ui::card(
-        "NUC1261SE4AE · Control / ALED / UART MCU",
-        &[
-            ("APROM Version", ui::accent(fmt_ver(b0.aprom_ver))),
-            (
-                "Board Tag",
-                format!("{:#04x}{}", b0.board_tag, if b0.board_tag == 0x22 { "  (M22)" } else { "" }),
-            ),
-            ("LDROM Version", format!("{:#04x}", b0.ldrom_ver)),
-            ("APROM Sum16", format!("{:#010x}", b0.aprom_checksum)),
-            ("PDID", pdid_str),
-        ],
-    );
+    let rows = mcu_base_rows(&b0, pdid, None);
+    ui::card("NUC1261SE4AE · Control / ALED / UART MCU", &rows);
     if pdid != PDID_NUC1261SE4AE {
         return Err(err("unexpected MCU part").into());
     }
@@ -446,6 +455,7 @@ pub fn info() -> Result<()> {
 pub fn ldrom_info(yes: bool) -> Result<()> {
     ui::confirm_card(
         yes,
+        "BOOT",
         "Gated Operation · NUC1261 LDROM Round-Trip",
         &[
             ("Action", "Reboot MCU into LDROM bootloader (0416:3f00) and back".into()),
@@ -464,7 +474,7 @@ pub fn ldrom_info(yes: bool) -> Result<()> {
     let mut ld_hid = enter_ldrom(hid)?;
     let query_res = ldrom_query_and_return(&mut ld_hid);
     drop(ld_hid); // close disconnected LDROM handle before waiting for APROM
-    sp.finish_and_clear();
+    sp.finish();
     let (fwver, pdid, config0, config1) = query_res?;
 
     let sp2 = ui::spinner("Waiting for 1462:3fa4 to return & probing scaler bridge…");
@@ -478,7 +488,7 @@ pub fn ldrom_info(yes: bool) -> Result<()> {
     let b0_after = parse_b0(&aprom_query(&mut mon, 0xB0)?);
     let pdid_after = parse_b2(&aprom_query(&mut mon, 0xB2)?);
     scaler_probe(&mut mon)?;
-    sp2.finish_and_clear();
+    sp2.finish();
 
     let cbs = (config0 >> 6) & 3;
     let cbs_str = if cbs == 1 {
@@ -495,28 +505,21 @@ pub fn ldrom_info(yes: bool) -> Result<()> {
     let unchanged = b0_after.aprom_ver == b0_before.aprom_ver
         && b0_after.aprom_checksum == b0_before.aprom_checksum
         && pdid_after == pdid_before;
-    let post_str = if unchanged {
-        ui::badge_ok(&format!(
-            "APROM unchanged ({}, {:#06x}) · scaler 0x6E ACK",
-            fmt_ver(b0_after.aprom_ver),
-            b0_after.aprom_checksum
-        ))
+    let roundtrip_str = if unchanged {
+        ui::badge_ok("APROM unchanged · scaler 0x6E ACK")
     } else {
         ui::badge_err("APROM state changed across round-trip")
     };
 
-    ui::card(
-        "NUC1261SE4AE · LDROM Bootloader",
-        &[
-            ("LDROM fwver", format!("{fwver:#04x}")),
-            ("PDID", format!("{pdid:#010x}  {}", ui::badge_ok("NUC1261SE4AE"))),
-            ("CONFIG0 / 1", format!("{config0:#010x}  /  {config1:#010x}")),
-            ("CBS (7:6)", cbs_str),
-            ("DFEN (bit 0)", dfen_str),
-            ("Max APROM", format!("{} bytes ({config1:#x})", ui::commas(config1 as usize))),
-            ("Post-Boot", post_str),
-        ],
-    );
+    let mut rows = mcu_base_rows(&b0_after, pdid, Some(fwver));
+    rows.extend([
+        ("CONFIG0 / 1", format!("{config0:#010x}  /  {config1:#010x}")),
+        ("CBS (7:6)", cbs_str),
+        ("DFEN (bit 0)", dfen_str),
+        ("Max APROM", format!("{} bytes ({config1:#x})", ui::commas(config1 as usize))),
+        ("Round-Trip", roundtrip_str),
+    ]);
+    ui::card("NUC1261SE4AE · Control / ALED / UART MCU (LDROM Verified)", &rows);
     if !unchanged {
         return Err(err("APROM state changed across read-only round-trip — investigate").into());
     }
@@ -543,6 +546,7 @@ pub fn flash(image_path: &Path, yes: bool) -> Result<()> {
             }
             ui::confirm_card(
                 yes,
+                "FLASH",
                 "Gated Operation · NUC1261 APROM Flash",
                 &[
                     ("Image", format!("{}  ({} bytes)", ui::bold(image_path.display()), ui::commas(img.len()))),
@@ -555,12 +559,13 @@ pub fn flash(image_path: &Path, yes: bool) -> Result<()> {
                 ],
             )?;
             let sp = ui::spinner("Rebooting MCU into LDROM (0416:3f00)…");
-            let r = enter_ldrom(hid);
-            sp.finish_and_clear();
-            (r?, false)
+            let ld = enter_ldrom(hid)?;
+            sp.finish();
+            (ld, false)
         } else if let Ok(ld_dev) = hidraw::find(LDROM_VID, LDROM_PID, None, &[]) {
             ui::confirm_card(
                 yes,
+                "FLASH",
                 "LDROM Recovery · NUC1261 APROM Flash",
                 &[
                     ("Device", ui::badge_warn("0416:3f00 LDROM already active (1462:3fa4 absent)")),
@@ -593,7 +598,7 @@ pub fn flash(image_path: &Path, yes: bool) -> Result<()> {
     let b0a = parse_b0(&aprom_query(&mut mon, 0xB0)?);
     let pdid_a = parse_b2(&aprom_query(&mut mon, 0xB2)?);
     scaler_probe(&mut mon)?;
-    sp.finish_and_clear();
+    sp.finish();
     if b0a.aprom_ver != v.version
         || b0a.aprom_checksum != dev_sum as u32
         || pdid_a != PDID_NUC1261SE4AE
