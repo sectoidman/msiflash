@@ -1,0 +1,551 @@
+//! NUC1261SE4AE control/ALED/UART MCU (docs/aled-uart/protocol.md).
+//!
+//! APROM-mode queries (report 0x01 on 1462:3FA4), read-only LDROM round-trip,
+//! and gated APROM-only NuMicro ISP update. LDROM and CONFIG0/CONFIG1 are
+//! never written; CMD_ERASE_ALL is deliberately not implemented.
+
+use crate::hidraw::{self, HidIo, Hidraw};
+use crate::scaler::{Tunnel, DESC_PREFIX, PID, VID};
+use crate::util::{self, be32, err, le16, le32, Result};
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::thread::sleep;
+use std::time::Duration;
+
+pub const LDROM_VID: u16 = 0x0416;
+pub const LDROM_PID: u16 = 0x3F00;
+pub const PDID_NUC1261SE4AE: u32 = 0x01205206;
+pub const MAX_APROM: usize = 129_024; // 0x1F800, below live CONFIG1 data-flash base
+pub const MODEL_INDEX: u8 = 0xAF; // MPG 272UX / 272URX OLED
+
+const APROM_TIMEOUT: Duration = Duration::from_millis(1000);
+const LDROM_TIMEOUT: Duration = Duration::from_millis(1000);
+const ERASE_TIMEOUT: Duration = Duration::from_secs(25); // packet 0 erases APROM
+
+// ---------------------------------------------------------------------------
+// APROM-mode queries (report ID 0x01)
+// ---------------------------------------------------------------------------
+
+pub fn aprom_query(io: &mut dyn HidIo, cmd: u8) -> io::Result<[u8; 64]> {
+    if !matches!(cmd, 0xB0 | 0xB2) {
+        return Err(err("only read-only APROM queries 0xB0/0xB2 are allowed here"));
+    }
+    let mut pkt = [0xFFu8; 64];
+    pkt[0] = 0x01;
+    pkt[1] = cmd;
+    io.write(&pkt)?;
+    let mut r = [0u8; 64];
+    let n = io.read(&mut r, APROM_TIMEOUT)?;
+    if n != 64 || r[0] != 0x01 || r[1] != 0x5A {
+        return Err(err(format!("bad APROM query response (n={n}, id={:#04x}, ack={:#04x})", r[0], r[1])));
+    }
+    Ok(r)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct B0Info {
+    pub aprom_ver: u8,
+    pub board_tag: u8,
+    pub ldrom_ver: u8,
+    pub aprom_checksum: u32,
+}
+
+pub fn parse_b0(r: &[u8; 64]) -> B0Info {
+    B0Info {
+        aprom_ver: r[2],
+        board_tag: r[3],
+        ldrom_ver: r[4],
+        aprom_checksum: be32(&r[9..13]),
+    }
+}
+
+pub fn parse_b2(r: &[u8; 64]) -> u32 {
+    be32(&r[2..6])
+}
+
+// ---------------------------------------------------------------------------
+// APROM image validation (§2)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct ApromImage {
+    pub version: u8,
+    pub model_index: u8,
+    pub len: usize,
+}
+
+pub fn validate_aprom(img: &[u8]) -> io::Result<ApromImage> {
+    if img.len() > MAX_APROM || img.len() < 0x100 {
+        return Err(err(format!("APROM image size {} outside 0x100..={MAX_APROM}", img.len())));
+    }
+    let sp = le32(&img[0..4]);
+    if !(0x20000000..=0x20005000).contains(&sp) || !sp.is_multiple_of(4) {
+        return Err(err(format!("initial SP {sp:#010x} not in SRAM 0x20000000..0x20005000")));
+    }
+    let reset = le32(&img[4..8]);
+    if reset & 1 == 0 || (reset & !1) >= img.len() as u32 {
+        return Err(err(format!("Reset_Handler {reset:#010x} not a Thumb address within APROM")));
+    }
+    for off in (8..0x40).step_by(4) {
+        let v = le32(&img[off..off + 4]);
+        if v != 0 && v & 1 == 0 {
+            return Err(err(format!("exception vector at {off:#x} lacks Thumb bit")));
+        }
+    }
+    // Model-index scan: "Inde" + model byte; version byte follows at +8.
+    let mut found = None;
+    for pos in util::find_all(img, b"Inde") {
+        if pos + 8 < img.len() && img[pos + 4] == MODEL_INDEX {
+            found = Some((img[pos + 4], img[pos + 8]));
+            break;
+        }
+    }
+    let (model_index, version) =
+        found.ok_or_else(|| err("no \"Inde\" signature with model index 0xAF (MPG 272UX/272URX)"))?;
+    // USB device descriptor: 18-byte descriptor (0x12, type 0x01) carrying
+    // VID 0x1462 / PID 0x3FA4 at descriptor offset 8..11.
+    let desc_ok = img.windows(12).any(|w| {
+        w[0] == 0x12 && w[1] == 0x01 && w[8] == 0x62 && w[9] == 0x14 && w[10] == 0xA4 && w[11] == 0x3F
+    });
+    if !desc_ok {
+        return Err(err("no 1462:3FA4 USB device descriptor found in image"));
+    }
+    Ok(ApromImage { version, model_index, len: img.len() })
+}
+
+pub fn aprom_sum16(img: &[u8]) -> u16 {
+    img.iter().fold(0u16, |a, &b| a.wrapping_add(b as u16))
+}
+
+// ---------------------------------------------------------------------------
+// LDROM NuMicro USB-HID ISP framing (§4.1)
+// ---------------------------------------------------------------------------
+
+pub fn ldrom_packet(cmd: u32, packno: u32, payload: &[u8]) -> io::Result<[u8; 64]> {
+    if payload.len() > 56 {
+        return Err(err("LDROM payload max 56 bytes"));
+    }
+    let mut p = [0u8; 64];
+    p[0..4].copy_from_slice(&cmd.to_le_bytes());
+    p[4..8].copy_from_slice(&packno.to_le_bytes());
+    p[8..8 + payload.len()].copy_from_slice(payload);
+    Ok(p)
+}
+
+pub fn packet_checksum(p: &[u8; 64]) -> u16 {
+    p.iter().fold(0u16, |a, &b| a.wrapping_add(b as u16))
+}
+
+pub fn verify_response(req: &[u8; 64], resp: &[u8; 64]) -> io::Result<()> {
+    if le16(&resp[0..2]) != packet_checksum(req) {
+        return Err(err("LDROM response checksum mismatch — aborting (no guessed resend)"));
+    }
+    if resp[2..4] != [0, 0] {
+        return Err(err("LDROM response reserved bytes nonzero"));
+    }
+    if le32(&resp[4..8]) != le32(&req[4..8]).wrapping_add(1) {
+        return Err(err("LDROM response packet number mismatch — aborting"));
+    }
+    Ok(())
+}
+
+pub struct Ldrom<'a> {
+    io: &'a mut dyn HidIo,
+    packno: u32,
+}
+
+impl<'a> Ldrom<'a> {
+    pub fn new(io: &'a mut dyn HidIo) -> Self {
+        Self { io, packno: 1 }
+    }
+
+    fn exchange(&mut self, cmd: u32, payload: &[u8], timeout: Duration) -> io::Result<[u8; 64]> {
+        let pkt = ldrom_packet(cmd, self.packno, payload)?;
+        // hidraw: unnumbered reports need a leading 0x00 report ID (65 bytes).
+        let mut w = [0u8; 65];
+        w[1..].copy_from_slice(&pkt);
+        self.io.write(&w)?;
+        let mut r = [0u8; 64];
+        let n = self.io.read(&mut r, timeout)?;
+        if n != 64 {
+            return Err(err(format!("LDROM response size {n} != 64")));
+        }
+        verify_response(&pkt, &r)?;
+        self.packno += 2;
+        Ok(r)
+    }
+
+    pub fn connect(&mut self) -> io::Result<()> {
+        self.exchange(0xAE, &[], LDROM_TIMEOUT).map(|_| ())
+    }
+
+    pub fn sync(&mut self) -> io::Result<()> {
+        self.exchange(0xA4, &self.packno.to_le_bytes(), LDROM_TIMEOUT).map(|_| ())
+    }
+
+    pub fn fwver(&mut self) -> io::Result<u8> {
+        Ok(self.exchange(0xA6, &[], LDROM_TIMEOUT)?[8])
+    }
+
+    pub fn devid(&mut self) -> io::Result<u32> {
+        Ok(le32(&self.exchange(0xB1, &[], LDROM_TIMEOUT)?[8..12]))
+    }
+
+    pub fn config(&mut self) -> io::Result<(u32, u32)> {
+        let r = self.exchange(0xA2, &[], LDROM_TIMEOUT)?;
+        Ok((le32(&r[8..12]), le32(&r[12..16])))
+    }
+
+    /// Reboot into APROM; no response is expected.
+    pub fn run_aprom(&mut self) -> io::Result<()> {
+        let pkt = ldrom_packet(0xAB, self.packno, &[])?;
+        let mut w = [0u8; 65];
+        w[1..].copy_from_slice(&pkt);
+        self.io.write(&w)
+    }
+
+    /// Stream a validated APROM image; returns the device-reported sum16.
+    /// Only called from the gated flash orchestrator.
+    pub(crate) fn update_aprom(&mut self, img: &[u8]) -> io::Result<u16> {
+        let mut payload = Vec::with_capacity(56);
+        payload.extend_from_slice(&0u32.to_le_bytes()); // start_addr = 0
+        payload.extend_from_slice(&(img.len() as u32).to_le_bytes());
+        payload.extend_from_slice(&img[..48]);
+        self.exchange(0xA0, &payload, ERASE_TIMEOUT)?;
+        let mut off = 48;
+        let mut last = [0u8; 64];
+        while off < img.len() {
+            let n = (img.len() - off).min(56);
+            last = self.exchange(0x00000000, &img[off..off + n], LDROM_TIMEOUT)?;
+            off += n;
+        }
+        let sum = le16(&last[8..10]);
+        if sum != aprom_sum16(img) {
+            return Err(err(format!(
+                "device APROM sum16 {sum:#06x} != image sum16 {:#06x}",
+                aprom_sum16(img)
+            )));
+        }
+        Ok(sum)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Orchestration
+// ---------------------------------------------------------------------------
+
+/// Scaler bridge health probe after returning to APROM: wake control port A
+/// (requires 0x6E ACK) and switch back to normal mode.
+fn scaler_probe(io: &mut dyn HidIo) -> io::Result<()> {
+    let mut t = Tunnel::new(io);
+    t.control_wake()?;
+    t.control_restore()
+}
+
+fn enter_ldrom(io: &mut dyn HidIo) -> Result<Hidraw> {
+    let mut pkt = [0u8; 64];
+    pkt[0] = 0x01;
+    pkt[1] = 0xA0;
+    io.write(&pkt)?;
+    sleep(Duration::from_secs(2));
+    let info = hidraw::wait_for(LDROM_VID, LDROM_PID, None, Duration::from_secs(10))?;
+    Ok(Hidraw::open(&info)?)
+}
+
+fn return_to_aprom(ld: &mut Ldrom) -> Result<Hidraw> {
+    ld.run_aprom()?;
+    let info = hidraw::wait_for(VID, PID, Some(DESC_PREFIX), Duration::from_secs(15))?;
+    Ok(Hidraw::open(&info)?)
+}
+
+pub fn info() -> Result<()> {
+    let _lock = hidraw::session_lock()?;
+    let dev = hidraw::find(VID, PID, Some(DESC_PREFIX))?;
+    let mut hid = Hidraw::open(&dev)?;
+    let b0 = parse_b0(&aprom_query(&mut hid, 0xB0)?);
+    let pdid = parse_b2(&aprom_query(&mut hid, 0xB2)?);
+    println!("APROM version: {:#04x} (V{}.{})", b0.aprom_ver, b0.aprom_ver >> 4, b0.aprom_ver & 0xF);
+    println!("board tag: {:#04x}{}", b0.board_tag, if b0.board_tag == 0x22 { " (M22)" } else { "" });
+    println!("LDROM version: {:#04x}", b0.ldrom_ver);
+    println!("APROM checksum: {:#010x}", b0.aprom_checksum);
+    println!("PDID: {pdid:#010x}{}", if pdid == PDID_NUC1261SE4AE { " (NUC1261SE4AE)" } else { " (UNEXPECTED)" });
+    if pdid != PDID_NUC1261SE4AE {
+        return Err(err("unexpected MCU part").into());
+    }
+    Ok(())
+}
+
+/// Read-only LDROM round-trip (§4.2a): reboot to bootloader, query, return.
+/// No flash writes; USB re-enumerates, DisplayPort unaffected.
+pub fn ldrom_info(yes: bool) -> Result<()> {
+    util::confirm(
+        yes,
+        "LDROM round-trip: reboots the MCU into the Nuvoton bootloader (0416:3f00) and back.\nNo flash writes; USB re-enumerates, DisplayPort video unaffected.\nRequires udev access for 0416:3f00 (see udev/72-msi-mpg272ux.rules).",
+    )?;
+    let _lock = hidraw::session_lock()?;
+    let dev = hidraw::find(VID, PID, Some(DESC_PREFIX))?;
+    let mut hid = Hidraw::open(&dev)?;
+    let b0_before = parse_b0(&aprom_query(&mut hid, 0xB0)?);
+    let pdid_before = parse_b2(&aprom_query(&mut hid, 0xB2)?);
+
+    let mut ld_hid = enter_ldrom(&mut hid)?;
+    let mut ld = Ldrom::new(&mut ld_hid);
+    ld.connect()?;
+    ld.sync()?;
+    let fwver = ld.fwver()?;
+    let pdid = ld.devid()?;
+    if pdid != PDID_NUC1261SE4AE {
+        return Err(err(format!("LDROM PDID {pdid:#010x} != NUC1261SE4AE")).into());
+    }
+    let (config0, config1) = ld.config()?;
+    let mut mon = return_to_aprom(&mut ld)?;
+    let b0_after = parse_b0(&aprom_query(&mut mon, 0xB0)?);
+    let pdid_after = parse_b2(&aprom_query(&mut mon, 0xB2)?);
+    scaler_probe(&mut mon)?;
+
+    println!("LDROM fwver: {fwver:#04x}");
+    println!("PDID: {pdid:#010x} (NUC1261SE4AE)");
+    println!("CONFIG0: {config0:#010x}  CONFIG1: {config1:#010x}");
+    let cbs = (config0 >> 6) & 3;
+    println!("CBS (bits 7:6): {cbs}{}", if cbs == 1 { " — boot from LDROM (cold-boot recovery enabled)" } else { " — UNEXPECTED" });
+    println!("DFEN (bit 0): {}{}", config0 & 1, if config0 & 1 == 0 { " — data flash enabled" } else { " — UNEXPECTED" });
+    println!("max APROM bytes: {config1} ({:#x})", config1);
+    if b0_after.aprom_ver != b0_before.aprom_ver
+        || b0_after.aprom_checksum != b0_before.aprom_checksum
+        || pdid_after != pdid_before
+    {
+        return Err(err("APROM state changed across read-only round-trip — investigate").into());
+    }
+    println!("APROM unchanged: version {:#04x}, checksum {:#010x}; scaler 0x6E ACK OK", b0_after.aprom_ver, b0_after.aprom_checksum);
+    Ok(())
+}
+
+/// Gated APROM-only update (§4.3). LDROM and CONFIG are never modified.
+pub fn flash(image_path: &Path, yes: bool) -> Result<()> {
+    let img = fs::read(image_path)?;
+    let v = validate_aprom(&img)?;
+    let sha = util::sha256_hex(&img);
+    let sum = aprom_sum16(&img);
+
+    let _lock = hidraw::session_lock()?;
+    let dev = hidraw::find(VID, PID, Some(DESC_PREFIX))?;
+    let mut hid = Hidraw::open(&dev)?;
+    let b0 = parse_b0(&aprom_query(&mut hid, 0xB0)?);
+    let pdid = parse_b2(&aprom_query(&mut hid, 0xB2)?);
+    if pdid != PDID_NUC1261SE4AE {
+        return Err(err(format!("PDID {pdid:#010x} != NUC1261SE4AE — refusing")).into());
+    }
+
+    util::confirm(
+        yes,
+        &format!(
+            "NUC1261 APROM update (APROM only; LDROM/CONFIG never touched)\n  image: {} ({} bytes)\n  sha256: {sha}\n  version: {:#04x} -> {:#04x}, expected sum16 {sum:#06x}\n  WARNING: one-way — LDROM cannot read back APROM. Archive the current version's bin before proceeding.\n  Requires udev access for 0416:3f00 (see udev/72-msi-mpg272ux.rules).",
+            image_path.display(),
+            img.len(),
+            b0.aprom_ver,
+            v.version
+        ),
+    )?;
+
+    let mut ld_hid = enter_ldrom(&mut hid)?;
+    let mut ld = Ldrom::new(&mut ld_hid);
+    ld.connect()?;
+    ld.sync()?;
+    let ld_pdid = ld.devid()?;
+    if ld_pdid != PDID_NUC1261SE4AE {
+        return Err(err(format!("LDROM PDID {ld_pdid:#010x} mismatch — refusing")).into());
+    }
+    let (config0, config1) = ld.config()?;
+    if (config0 & 0xC0) != 0x40 {
+        return Err(err(format!("CONFIG0 {config0:#010x}: CBS != 01 (LDROM boot) — cold-boot recovery not confirmed, refusing")).into());
+    }
+    if config0 & 1 != 0 {
+        return Err(err(format!("CONFIG0 {config0:#010x}: DFEN != 0 — unexpected data-flash layout, refusing")).into());
+    }
+    if img.len() > config1 as usize {
+        return Err(err(format!("image {} bytes exceeds CONFIG1 APROM limit {config1}", img.len())).into());
+    }
+    eprintln!("CONFIG0={config0:#010x} CONFIG1={config1:#010x}; streaming {} bytes...", img.len());
+    let dev_sum = ld.update_aprom(&img)?;
+    let mut mon = return_to_aprom(&mut ld)?;
+
+    let b0a = parse_b0(&aprom_query(&mut mon, 0xB0)?);
+    let pdid_a = parse_b2(&aprom_query(&mut mon, 0xB2)?);
+    scaler_probe(&mut mon)?;
+    if b0a.aprom_ver != v.version || b0a.aprom_checksum != dev_sum as u32 || pdid_a != PDID_NUC1261SE4AE {
+        return Err(err(format!(
+            "post-update verification failed: ver={:#04x} checksum={:#010x} pdid={pdid_a:#010x}",
+            b0a.aprom_ver, b0a.aprom_checksum
+        )).into());
+    }
+    println!(
+        "APROM update complete: version {:#04x}, checksum {:#010x}, PDID {pdid_a:#010x}, scaler bridge ACK OK",
+        b0a.aprom_ver, b0a.aprom_checksum
+    );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Offline LDROM flow tests (echo mock computes checksums from host packets).
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    struct EchoState {
+        writes: Vec<Vec<u8>>,
+        resp_data: Vec<u8>,
+        corrupt_checksum: bool,
+        exchanges: usize,
+    }
+
+    #[derive(Clone)]
+    struct LdromEcho(Rc<RefCell<EchoState>>);
+
+    impl LdromEcho {
+        fn new(resp_data: &[u8]) -> Self {
+            Self(Rc::new(RefCell::new(EchoState {
+                writes: Vec::new(),
+                resp_data: resp_data.to_vec(),
+                corrupt_checksum: false,
+                exchanges: 0,
+            })))
+        }
+        fn writes(&self) -> Vec<Vec<u8>> {
+            self.0.borrow().writes.clone()
+        }
+        fn set_resp_data(&self, d: &[u8]) {
+            self.0.borrow_mut().resp_data = d.to_vec();
+        }
+        fn corrupt(&self) {
+            self.0.borrow_mut().corrupt_checksum = true;
+        }
+        fn exchanges(&self) -> usize {
+            self.0.borrow().exchanges
+        }
+    }
+
+    impl HidIo for LdromEcho {
+        fn write(&mut self, buf: &[u8]) -> io::Result<()> {
+            self.0.borrow_mut().writes.push(buf.to_vec());
+            Ok(())
+        }
+        fn read(&mut self, buf: &mut [u8], _t: Duration) -> io::Result<usize> {
+            let mut s = self.0.borrow_mut();
+            let w = s.writes.last().unwrap().clone();
+            assert_eq!(w.len(), 65, "LDROM writes must be 65 bytes (0x00 report ID + 64)");
+            assert_eq!(w[0], 0x00);
+            let pkt: [u8; 64] = w[1..].try_into().unwrap();
+            let mut r = [0u8; 64];
+            let mut ck = packet_checksum(&pkt);
+            if s.corrupt_checksum {
+                ck ^= 1;
+            }
+            r[0..2].copy_from_slice(&ck.to_le_bytes());
+            r[4..8].copy_from_slice(&(le32(&pkt[4..8]) + 1).to_le_bytes());
+            let n = s.resp_data.len().min(56);
+            r[8..8 + n].copy_from_slice(&s.resp_data[..n]);
+            s.exchanges += 1;
+            buf[..64].copy_from_slice(&r);
+            Ok(64)
+        }
+    }
+
+    #[test]
+    fn ldrom_session_sequence_and_framing() {
+        let m = LdromEcho::new(&[0x15]);
+        let mut io = m.clone();
+        let mut ld = Ldrom::new(&mut io);
+        ld.connect().unwrap();
+        ld.sync().unwrap();
+        assert_eq!(ld.fwver().unwrap(), 0x15);
+        let w = m.writes();
+        for (i, x) in w.iter().enumerate() {
+            let pkt = &x[1..];
+            assert_eq!(le32(&pkt[4..8]), (1 + 2 * i) as u32);
+        }
+        assert_eq!(le32(&w[0][1..5]), 0xAE);
+        assert_eq!(le32(&w[1][1..5]), 0xA4);
+        assert_eq!(le32(&w[1][9..13]), 3); // sync payload echoes packno
+        assert_eq!(le32(&w[2][1..5]), 0xA6);
+    }
+
+    #[test]
+    fn ldrom_checksum_mismatch_aborts() {
+        let m = LdromEcho::new(&[]);
+        m.corrupt();
+        let mut io = m.clone();
+        let mut ld = Ldrom::new(&mut io);
+        assert!(ld.connect().is_err());
+        assert_eq!(m.writes().len(), 1, "no resend guessing after checksum mismatch");
+    }
+
+    #[test]
+    fn ldrom_devid_config_parse() {
+        let mut data = vec![0u8; 8];
+        data[0..4].copy_from_slice(&PDID_NUC1261SE4AE.to_le_bytes());
+        let m = LdromEcho::new(&data);
+        let mut io = m.clone();
+        let mut ld = Ldrom::new(&mut io);
+        assert_eq!(ld.devid().unwrap(), PDID_NUC1261SE4AE);
+        let mut cfg = vec![0u8; 8];
+        cfg[0..4].copy_from_slice(&0xFFFFFB7Eu32.to_le_bytes());
+        cfg[4..8].copy_from_slice(&0x0001F800u32.to_le_bytes());
+        m.set_resp_data(&cfg);
+        let (c0, c1) = ld.config().unwrap();
+        assert_eq!(c0, 0xFFFFFB7E);
+        assert_eq!(c1, 0x0001F800);
+        assert_eq!((c0 >> 6) & 3, 1); // CBS: LDROM boot
+        assert_eq!(c0 & 1, 0); // DFEN: data flash enabled
+        assert_eq!(c1 as usize, MAX_APROM);
+    }
+
+    #[test]
+    fn update_aprom_packet_stream_and_sum16() {
+        // 48 + 56*2 + 10 = 170 bytes -> 1 UPDATE + 3 continuation packets
+        let img: Vec<u8> = (0..170u32).map(|i| (i % 256) as u8).collect();
+        let sum = aprom_sum16(&img);
+        let m = LdromEcho::new(&sum.to_le_bytes());
+        let mut io = m.clone();
+        let mut ld = Ldrom::new(&mut io);
+        assert_eq!(ld.update_aprom(&img).unwrap(), sum);
+        let w = m.writes();
+        assert_eq!(w.len(), 4);
+        let p0 = &w[0][1..];
+        assert_eq!(le32(&p0[0..4]), 0xA0);
+        assert_eq!(le32(&p0[8..12]), 0);
+        assert_eq!(le32(&p0[12..16]), 170);
+        assert_eq!(&p0[16..64], &img[..48]);
+        let p1 = &w[1][1..];
+        assert_eq!(le32(&p1[0..4]), 0);
+        assert_eq!(&p1[8..64], &img[48..104]);
+        let p3 = &w[3][1..];
+        assert_eq!(&p3[8..18], &img[160..170]);
+        assert!(p3[18..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn update_aprom_sum16_mismatch_is_fatal() {
+        let img = vec![0x42u8; 170];
+        let m = LdromEcho::new(&0xBEEFu16.to_le_bytes()); // wrong device sum
+        let mut io = m.clone();
+        let mut ld = Ldrom::new(&mut io);
+        assert!(ld.update_aprom(&img).is_err());
+    }
+
+    #[test]
+    fn run_aprom_no_response_expected() {
+        let m = LdromEcho::new(&[]);
+        let mut io = m.clone();
+        let mut ld = Ldrom::new(&mut io);
+        ld.run_aprom().unwrap();
+        let w = m.writes();
+        assert_eq!(w.len(), 1);
+        assert_eq!(le32(&w[0][1..5]), 0xAB);
+        assert_eq!(m.exchanges(), 0, "must not wait for a response");
+    }
+}

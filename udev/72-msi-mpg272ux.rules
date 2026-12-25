@@ -1,0 +1,23 @@
+# MSI MPG 272UX OLED — msiflash unprivileged access rules
+# Install: sudo cp 72-msi-mpg272ux.rules /etc/udev/rules.d/
+#          sudo udevadm control --reload-rules && sudo udevadm trigger
+#
+# Grants the active seat user (TAG+="uaccess") read/write access to:
+#   - the NUC1261 HID bridge (1462:3fa4 APROM mode, 0416:3f00 LDROM ISP)
+#   - the VL817 USB hub control endpoints (2109:0817 / 2109:2817)
+# 2109:0817/2817 are generic VIA Labs VID:PIDs; msiflash additionally verifies
+# chip registers (0xF88E==0x38, 0xF88F==0x35) and the downstream monitor
+# topology before touching the Share-SPI interface.
+
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1462", ATTRS{idProduct}=="3fa4", \
+    MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="1462", ATTR{idProduct}=="3fa4", \
+    MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0416", ATTRS{idProduct}=="3f00", \
+    MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="0416", ATTR{idProduct}=="3f00", \
+    MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2109", ATTR{idProduct}=="0817", \
+    MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="2109", ATTR{idProduct}=="2817", \
+    MODE="0660", TAG+="uaccess"

@@ -1,0 +1,169 @@
+{
+  "schema_version": 1,
+  "purpose": "Clean-room protocol test vectors for MSI MPG 272UX OLED Linux CLI implementation",
+  "scaler_rtd2739": {
+    "crc8_poly_0x07": {
+      "ascii_123456789": "0xF4",
+      "erased_64k_0xff": "0xDE",
+      "erased_4k_0xff": "0x09"
+    },
+    "ddcci_wake_0x6e": {
+      "slave_write": "0x6E",
+      "payload_hex": "71 81 AA 34",
+      "checksum_rule": "0x6E ^ 0x71 ^ 0x81 ^ 0xAA == 0x34",
+      "exit_0x6a_payload_hex": "71 01"
+    },
+    "bank0_ab_partition_table": {
+      "slot_a_offset": "0x00A62C",
+      "slot_a_raw_hex": "01 00 04 e3 05 00 02 00 39 00 0e 00 0e 00 00 e0 09 e3 ff ff",
+      "slot_a_decoded": {
+        "flag_bank": 1,
+        "flag_offset": "0xE304",
+        "flag_len": 5,
+        "start_bank": 2,
+        "end_bank": 57,
+        "flag_sector": 14,
+        "sector_base": "0xE000",
+        "flag_end": "0xE309"
+      },
+      "slot_b_offset": "0x00A640",
+      "slot_b_raw_hex": "01 00 04 f3 05 00 3a 00 71 00 0f 00 0f 00 00 f0 09 f3 ff ff",
+      "slot_b_decoded": {
+        "flag_bank": 1,
+        "flag_offset": "0xF304",
+        "flag_len": 5,
+        "start_bank": 58,
+        "end_bank": 113,
+        "flag_sector": 15,
+        "sector_base": "0xF000",
+        "flag_end": "0xF309"
+      }
+    },
+    "dual_slot_live_ca_replies": {
+      "slot_a_active_ca_02_reply_hex": "CA 3A 00 38 00",
+      "slot_a_active_ca_02_decoded": {
+        "start_bank": 58,
+        "fw_code_size_banks": 56
+      },
+      "slot_a_active_ca_04_reply_hex": "CA 00 01 F3 04",
+      "slot_a_active_ca_04_decoded": {
+        "user_flag_addr": "0x01F304"
+      },
+      "slot_b_active_ca_02_reply_hex": "CA 02 00 38 00",
+      "slot_b_active_ca_02_decoded": {
+        "start_bank": 2,
+        "fw_code_size_banks": 56
+      },
+      "slot_b_active_ca_04_reply_hex": "CA 00 01 E3 04",
+      "slot_b_active_ca_04_decoded": {
+        "user_flag_addr": "0x01E304"
+      }
+    },
+    "long_write_0x70_256b_page_headers": {
+      "logical_length": 257,
+      "packet_count": 5,
+      "report_0_header_hex": "05 05 00 94 01 01 00 00",
+      "report_1_header_hex": "05 05 01 94 00 00 00 00",
+      "report_4_header_hex": "05 05 04 94 00 00 00 00",
+      "ack_byte6_expected": 1
+    },
+    "user_flag_commit": {
+      "commit_5b_hex": "AA FF AA FF FF",
+      "reg_0x71_value": 4,
+      "crc8_5b": "0x14",
+      "slot_b_target_addr": "0x01F304",
+      "slot_a_target_addr": "0x01E304"
+    }
+  },
+  "usb_c_hub_vl817_vl103r": {
+    "hd1_header_32b_hex": "05 38 30 00 20 00 78 ec 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ff 80 02 ef",
+    "hd1_crc8": "0xEF",
+    "hd2_header_32b_hex": "05 38 30 00 00 00 78 ec 00 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ff 02 a6",
+    "hd2_crc8": "0xA6",
+    "vl103r_crc16_usb": {
+      "ascii_123456789": "0xB4C8",
+      "live_0a970621_slot_a_32k": "0x6446",
+      "update_0a970721_32k": "0x3211"
+    },
+    "spi_addr_encoding_examples": [
+      {
+        "addr": "0x020000",
+        "opcode": "0x03",
+        "wValue": "0x0203",
+        "wIndex": "0x0000"
+      },
+      {
+        "addr": "0x021000",
+        "opcode": "0x20",
+        "wValue": "0x0220",
+        "wIndex": "0x0010"
+      },
+      {
+        "addr": "0x020040",
+        "opcode": "0x02",
+        "wValue": "0x0202",
+        "wIndex": "0x4000"
+      }
+    ]
+  },
+  "mcu_nuc1261se4ae": {
+    "aprom_rid01_live_queries": {
+      "cmd_b0_req_prefix_hex": "01 B0 FF FF",
+      "cmd_b0_reply_prefix_hex": "01 5A 60 22 15 00 00 D9 26 00 00 05 94 01 02",
+      "cmd_b0_decoded": {
+        "ack": "0x5A",
+        "aprom_ver": "0x60",
+        "layout_ver": "0x22",
+        "ldrom_ver": "0x15",
+        "aprom_checksum": "0x00000594"
+      },
+      "cmd_b2_req_prefix_hex": "01 B2 FF FF",
+      "cmd_b2_reply_prefix_hex": "01 5A 01 20 52 06",
+      "cmd_b2_decoded": {
+        "ack": "0x5A",
+        "pdid": "0x01205206",
+        "part": "NUC1261SE4AE"
+      }
+    },
+    "ldrom_0416_3f00_framing": {
+      "cmd_connect_64b_hex": "ae 00 00 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "cmd_connect_expected_checksum": "0x00AF",
+      "cmd_connect_expected_reply_packno": 2,
+      "cmd_sync_packno3_64b_hex": "a4 00 00 00 03 00 00 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "cmd_sync_packno3_expected_checksum": "0x00AA",
+      "cmd_sync_packno3_expected_reply_packno": 4,
+      "live_ldrom_readback": {
+        "fwver": "0x15",
+        "pdid": "0x01205206",
+        "config0": "0xFFFFFB7E",
+        "config1": "0x0001F800",
+        "max_aprom_bytes": 129024,
+        "v61_aprom_sum16": "0x4C4A",
+        "v61_post_b0_prefix_hex": "01 5A 61 22 15 00 00 D9 26 00 00 4C 4A 01 02"
+      }
+    }
+  },
+  "lighting_mystic_light_reference": {
+    "note": "Reference only \u2014 upstream OpenRGB (July 2026+, RGBController_MSIMonitor72) handles lighting",
+    "feature_72_live_snapshot_168b_hex": "72 21 ff 00 00 00 28 00 ff 00 80 00 21 ff 00 00 00 28 00 ff 00 80 00 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 ff 00 00 ff 00 00 ff 00 00 ff 00 00 ff 00 00 ff 00 00 ff 00 00 ff 00 00 ff 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+    "decoded_summary": {
+      "report_id": "0x72",
+      "mode": 33,
+      "color1_rgb": [
+        255,
+        0,
+        0
+      ],
+      "speed": 0,
+      "brightness": 40,
+      "color2_rgb": [
+        0,
+        255,
+        0
+      ],
+      "flags": "0x80",
+      "led_count_array_b": 9,
+      "store_to_flash": 0
+    }
+  }
+}
