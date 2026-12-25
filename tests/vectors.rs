@@ -180,6 +180,13 @@ fn slot_identity_header_0xf800_vectors() {
     // Blank slot returns Ok(None)
     assert_eq!(parse_slot_identity(&[0xFF; SLOT_IDENTITY_LEN]).unwrap(), None);
 
+    // Code immediately following panel's 0xFF (no model_index, no extra 0xFF pad) -> model_index = None
+    let mut buf_code = buf_a;
+    buf_code[raw_a.len() - 1..raw_a.len() + 3].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+    let id_code = parse_slot_identity(&buf_code).unwrap().unwrap();
+    assert_eq!(id_code.fw_version, id_a.fw_version);
+    assert_eq!(id_code.model_index, None);
+
     // Offline image validation: accepts matching model/panel, refuses blank or wrong model/panel/index
     let mut img = vec![0xFFu8; 0x10000];
     assert!(validate_scaler_image(&img).is_err()); // blank refused

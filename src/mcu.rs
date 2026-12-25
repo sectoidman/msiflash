@@ -526,6 +526,27 @@ pub fn ldrom_info(yes: bool) -> Result<()> {
     Ok(())
 }
 
+pub fn check_image(path: &Path) -> Result<()> {
+    let img = fs::read(path)?;
+    let meta = validate_aprom(&img)?;
+    let sum = aprom_sum16(&img);
+    ui::card(
+        "NUC1261SE4AE · APROM Image Validation",
+        &[
+            ("File", ui::bold(path.display())),
+            ("Size", format!("{} bytes (<= {} max)", ui::commas(meta.len), ui::commas(MAX_APROM))),
+            ("APROM Version", ui::accent(fmt_ver(meta.version))),
+            ("Model Index", format!("{:#04x}  {}", meta.model_index, ui::badge_ok("Inde marker matched"))),
+            ("USB Descriptor", format!("1462:3fa4  {}", ui::badge_ok("present"))),
+            ("Vectors", ui::badge_ok("valid Cortex-M0 SP/Reset/Thumb")),
+            ("APROM Sum16", format!("{sum:#06x}")),
+            ("SHA-256", util::sha256_hex(&img)),
+            ("Status", ui::badge_ok("valid APROM image")),
+        ],
+    );
+    Ok(())
+}
+
 /// Gated APROM-only update (§4.3). Supports normal APROM-to-LDROM entry on
 /// `1462:3FA4` AND automatic LDROM recovery when `0416:3F00` is already present.
 /// LDROM and CONFIG are never modified.

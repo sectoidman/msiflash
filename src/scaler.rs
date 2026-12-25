@@ -281,7 +281,7 @@ pub fn decode_ca04(r: &[u8]) -> io::Result<u32> {
 }
 
 // ---------------------------------------------------------------------------
-// Per-slot +0x00F800 identity header (§2.3) & zero-ISP RID 0x01 queries (§4.2)
+// Per-slot +0x00F800 identity header (§2.3) & live-query RID 0x01 commands (§4.2)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -328,10 +328,10 @@ pub fn parse_slot_identity(raw: &[u8]) -> io::Result<Option<SlotIdentity>> {
     let panel = std::str::from_utf8(fields[3])
         .map_err(|_| err("non-UTF8 panel name in +0x00F800 header"))?
         .to_string();
+    // Treat a trailing multi-byte run (code immediately following the panel's 0xFF) as no model_index.
     let model_index = match fields.get(4).copied() {
         Some([b]) => Some(*b),
-        Some([]) | None => None,
-        Some(_) => return Err(err("unexpected model_index length in +0x00F800 header")),
+        _ => None,
     };
     Ok(Some(SlotIdentity {
         fw_version,
@@ -464,7 +464,7 @@ fn rid01_exchange(io: &mut dyn HidIo, cmd: &[u8]) -> io::Result<[u8; 64]> {
     Ok(r)
 }
 
-/// Zero-ISP running scaler identity queries on 1462:3FA4 IF0 Report ID `0x01` (§4.2).
+/// Live-query running scaler identity on 1462:3FA4 IF0 Report ID `0x01` (§4.2).
 pub fn query_running_info(io: &mut dyn HidIo) -> io::Result<RunningInfo> {
     let fw_version = decode_rid01_fw_version(&rid01_exchange(io, b"58001<0")?)?;
     let model_index = decode_rid01_model_index(&rid01_exchange(io, b"5800140")?)?;
@@ -534,7 +534,7 @@ fn mcu_write_allowed(reg: u8, val: u8, write_phase: bool) -> bool {
         0x6C => val & 0xC0 == 0,    // masked read-engine control
         0x6D => write_phase && val == 0x02,
         0x71 => write_phase, // page_length - 1
-        0x72..=0x74 => write_phase, // range-CRC end address
+        0x72..=0x74 => true, // range-CRC end address (read-only)
         0x77 | 0xEE => false, // only via authorized RMW below
         _ => false,
     }
@@ -543,7 +543,8 @@ fn mcu_write_allowed(reg: u8, val: u8, write_phase: bool) -> bool {
 fn mcu_rmw_allowed(reg: u8, mask: u8, val: u8, write_phase: bool) -> bool {
     match (reg, mask, val) {
         (0x6F, 0x7F, 0x00) => true, // non-resetting ISP exit
-        (0x6F, 0xFF, 0x04) | (0x6F, 0xFF, 0x20) => write_phase, // CRC / program trigger
+        (0x6F, 0xFF, 0x04) => true, // hardware range-CRC trigger (read-only)
+        (0x6F, 0xFF, 0x20) => write_phase, // page program trigger
         (0x6C, 0x3F, _) => val & 0xC0 == 0,
         (0x77, 0xDF, 0x00) => write_phase,
         (0xEE, 0xFD, 0x02) => write_phase, // reset / auto-switch
@@ -1208,8 +1209,8 @@ impl<'a> Tunnel<'a> {
         self.wait_idle_60()
     }
 
-    /// Hardware range CRC-8 over [start, end] inclusive (§11.2).
-    pub fn range_crc(&mut self, _auth: &WriteAuth, start: u32, end: u32) -> io::Result<u8> {
+    /// Hardware range CRC-8 over [start, end] inclusive (§11.2, read-only).
+    pub fn range_crc(&mut self, start: u32, end: u32) -> io::Result<u8> {
         if end < start || end >= FLASH_SIZE {
             return Err(err("bad CRC range"));
         }
@@ -1270,7 +1271,7 @@ impl<'a> Tunnel<'a> {
         if rb != COMMIT_FLAG {
             return Err(err(format!("commit flag read-back mismatch at {flag_addr:#x}")));
         }
-        let crc = self.range_crc(auth, flag_addr, flag_addr + 4)?;
+        let crc = self.range_crc(flag_addr, flag_addr + 4)?;
         if crc != 0x14 {
             return Err(err(format!("commit flag range CRC {crc:#04x} != 0x14")));
         }
@@ -1506,10 +1507,8 @@ pub(crate) mod tests {
         assert!(t.write_mcu(0x62, 0x06).is_err());
         assert!(t.write_mcu(0x6D, 0x02).is_err());
         assert!(t.write_mcu(0x71, 0x04).is_err());
-        assert!(t.write_mcu(0x72, 0x00).is_err());
         assert!(t.rmw_mcu(0xEE, 0xFD, 0x02).is_err());
         assert!(t.rmw_mcu(0x6F, 0xFF, 0x20).is_err());
-        assert!(t.rmw_mcu(0x6F, 0xFF, 0x04).is_err());
         assert!(t.rmw_mcu(0x77, 0xDF, 0x00).is_err());
         assert!(t.rmw_scaler(0x109B, 0xF0, 0x01).is_err());
         assert!(t.rmw_scaler(0x223B, 0xFE, 0x01).is_err());

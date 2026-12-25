@@ -27,39 +27,59 @@ fn confirm(interactive: bool, token: &str, title: &str, rows: &[(&str, String)])
 }
 
 fn demo_scaler(interactive: bool, fast: bool) {
+    ui::warn("entering ISP mode — screen will briefly blank/reset");
+    let pb_v = ui::steps_bar(56, "Verify CRCs");
+    for bank in 58..=113 {
+        pb_v.set_message(format!("bank {bank:>3}"));
+        pause(12, fast);
+        pb_v.inc(1);
+    }
+    pb_v.finish_and_clear();
+
+    ui::card(
+        "RTD2739 Scaler · Flash Verification",
+        &[
+            ("Image", ui::bold("FW.021.bin")),
+            ("Target", "Slot B (banks 58..113 · active)".into()),
+            ("Mode", "fast hardware range CRC-8 (56 banks)".into()),
+            ("Flash Header", format!("FW.021  {}", ui::badge_ok("+0x00F800 header matches"))),
+            ("Result", ui::badge_ok("all 56/56 hardware bank CRC-8s matched")),
+        ],
+    );
+
     confirm(
         interactive,
         "FLASH",
         "Gated Operation · RTD2739 Scaler A/B Flash",
         &[
-            ("Image", format!("{}  (3,670,016 bytes · 56 banks)", ui::bold("FW.021.bin"))),
+            ("Image", format!("{}  (56-bank update payload)", ui::bold("FW.021.bin"))),
             (
                 "Payload ID",
                 format!("{}  ·  MPG272UX OLED  ·  SDC QMC265AA01-D01", ui::accent("FW.021")),
             ),
             ("SHA-256", "4516c7a405c26d9ddde167672cf5fb593196ec39ec164e7911ff6d975e5e535b".into()),
             ("Target", "inactive slot (live CA; active slot & bank 0 locked)".into()),
-            ("Backup", "./scaler_backup_20261225_094500Z.bin  (will auto-save verified 8 MiB dump first)".into()),
-            ("Runtime", "~30 min (~18 min backup + ~11–12 min flash) · use `systemd-inhibit --what=sleep:idle`".into()),
+            ("Backup", "./scaler_backup_20261225_094500Z.bin  (will auto-save verified active-slot 56-bank backup first)".into()),
+            ("Runtime", "~19 min (~7.5 min active-slot backup + ~11–12 min flash) · use `systemd-inhibit --what=sleep:idle`".into()),
         ],
     );
 
-    let sp = ui::spinner("Entering ISP & verifying scaler / GD25Q64C / byte-0 overlap…");
+    let sp = ui::spinner("Querying active slot, entering ISP & verifying scaler / GD25Q64C…");
     pause(600, fast);
     sp.finish();
 
-    let pb_bak = ui::bytes_bar(8 * 1024 * 1024, "Scaler 8 MiB");
-    for _ in 0..32 {
-        pb_bak.inc(256 * 1024);
+    let pb_bak = ui::bytes_bar(56 * 65_536, "Slot A 3.5 MiB");
+    for _ in 0..28 {
+        pb_bak.inc(131_072);
         pause(25, fast);
     }
     pb_bak.finish_and_clear();
 
     ui::step("Target Slot B (banks 58..113, flag 0x01f304)  ·  saved SR fc/00/20");
 
-    let pb = ui::steps_bar(56, "Scaler flash");
+    let pb = ui::steps_bar(56, "Scaler A/B");
     for bank in (58..=113).rev() {
-        pb.set_message(format!("bank {bank:>3} (erase/prog/crc/rb)"));
+        pb.set_message(format!("bank {bank:>3} · verified ✓"));
         pause(25, fast);
         pb.inc(1);
     }

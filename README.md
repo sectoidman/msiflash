@@ -12,9 +12,9 @@ proprietary implementation artifacts were consulted or imported.
 
 | Subsystem | Commands | Notes |
 |---|---|---|
-| RTD2739 scaler (8 MiB GD25Q64C, dual-slot A/B) | `scaler backup`, `scaler inspect`, `scaler flash` | Full validated backup; flashing tool; inspect tool with multiple modes |
-| VL817 + VL103R Share-SPI (256 KiB) | `hub backup`, `hub info`, `hub check-image`, `hub flash` | Full 256 KiB backup + VL103R primary-slot update (`0x20000–0x27FFF` only). VL817 hub (`0x00000–0x1FFFF`), Copy B fallback (`0x28000–0x2FFFF`), chip erase (`0xC7`), and soft replug (`0xF6`) are not touched. |
-| NUC1261SE4AE control/ALED/UART MCU | `mcu info`, `mcu ldrom-info`, `mcu flash` | APROM-only updates; LDROM and CONFIG0/CONFIG1 are not touched. |
+| RTD2739 scaler (8 MiB GD25Q64C, dual-slot A/B) | `scaler info`, `scaler backup`, `scaler check-image`, `scaler verify`, `scaler flash` | Active-slot (56-bank) or `--full` (8 MiB) backup; fast CRC / `--full` verify; A/B flash & rollback |
+| VL817 + VL103R Share-SPI (256 KiB) | `hub info`, `hub backup`, `hub check-image`, `hub flash` | Full 256 KiB backup + VL103R primary-slot update (`0x20000–0x27FFF` only). VL817 hub (`0x00000–0x1FFFF`), Copy B fallback (`0x28000–0x2FFFF`), chip erase (`0xC7`), and soft replug (`0xF6`) are not touched. |
+| NUC1261SE4AE control/ALED/UART MCU | `mcu info`, `mcu ldrom-info`, `mcu check-image`, `mcu flash` | APROM-only updates; LDROM and CONFIG0/CONFIG1 are not touched. |
 
 ## Build & Install
 
@@ -51,12 +51,17 @@ topology (`1462:3FA4` on `2109:2817` Port 4) before any Share-SPI access.
 ## Usage
 
 ```sh
-systemd-inhibit --what=sleep:idle msiflash scaler backup [scaler.bin]
-                                      # 8 MiB dump + .json + .edid (default: scaler_backup_<UTC>.bin; ~18 min)
-msiflash scaler inspect               # live running FW & dual-slot status (non-intrusive; no screen reset)
-msiflash scaler inspect --isp         # also enter ISP to read bank-0 table, flags & both Slot A/B FW (briefly resets screen)
+systemd-inhibit --what=sleep:idle msiflash scaler backup [scaler.bin] [--full]
+                                      # active-slot 56-bank backup (~7.5 min, manufacturer format) or --full 8 MiB (~18 min)
+msiflash scaler info                  # live running FW & dual-slot status (non-intrusive; no screen reset)
+msiflash scaler info --isp            # also enter ISP to read bank-0 table, flags & both Slot A/B FW (briefly resets screen)
+msiflash scaler check-image FW.021.bin # offline validation of a 56-bank update payload or 8 MiB backup dump
+msiflash scaler verify FW.021.bin [--full] [--slot a|b]
+                                      # verify live flash against image (fast hardware CRCs ~2-5 s, or --full byte-for-byte)
 systemd-inhibit --what=sleep:idle msiflash scaler flash FW.021.bin
-                                      # gated: auto-saves verified 8 MiB backup first (~30 min), or pass --backup <existing> (~11-12 min)
+                                      # gated: auto-saves verified active-slot backup first (~19 min); pass --backup <existing> or --no-backup (~11-12 min)
+systemd-inhibit --what=sleep:idle msiflash scaler flash scaler.bin --backup scaler.bin [--from-slot a|b]
+                                      # roll back from a 56-bank active-slot backup or 8 MiB dump
 
 msiflash hub backup [hub.bin]         # full 256 KiB Share-SPI dump (default: vl103r_backup_<UTC>.bin)
 msiflash hub info                     # chip ID, RDSR, headers, primary (0x20000) & fallback (0x28000) PD versions
@@ -67,6 +72,8 @@ msiflash hub flash hub.bin --backup hub.bin
 
 msiflash mcu info                     # APROM/LDROM versions, checksum, PDID
 msiflash mcu ldrom-info               # read-only LDROM round-trip (type BOOT or --yes; reboots MCU, no flash writes)
+msiflash mcu check-image MPG272URX_UART_ALED_M22_V6_1.bin
+                                      # offline validation of an APROM image (size, vectors, model marker, USB descriptor)
 msiflash mcu flash MPG272URX_UART_ALED_M22_V6_1.bin
                                       # also auto-recovers if already in LDROM (0416:3f00)
 ```
@@ -117,7 +124,7 @@ the monitor. Run long scaler backups/flashes under `systemd-inhibit
   a full AC power cycle so VL103R reloads from `0x20000`).
 
 Live runs that enter ISP change runtime controller state even when read-only
-(`scaler inspect` uses a non-intrusive live query by default; `scaler inspect --isp`
+(`scaler info` uses a non-intrusive live query by default; `scaler info --isp`
 reads 146 B in ISP and may briefly reset the screen, while `scaler backup`
 holds ISP mode for ~18 min). It is recommended to run ISP operations on a clean
 power-cycled target, and power-cycle after long ISP sessions.

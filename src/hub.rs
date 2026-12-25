@@ -554,7 +554,8 @@ impl<T: HubIo> Hub<T> {
         self.spi_wren(auth)?;
         let (v, i) = spi_addr(addr, 0x02);
         self.io.ctrl_out(0xD4, v, i, data)?;
-        sleep_hw(Duration::from_millis(2));
+        // GD25Q20C datasheet max tPP = 3.0 ms (typical 0.7 ms).
+        sleep_hw(Duration::from_millis(4));
         let rb = self.spi_read(addr, data.len() as u8)?;
         if rb != data {
             return Err(err(format!(
@@ -892,7 +893,19 @@ pub fn flash_pd(image_path: &Path, backup_opt: Option<&Path>, yes: bool) -> Resu
     if take_backup {
         backup_with_hub(&hub, &backup_path)?;
     }
-    let out = flash_pd_session(&hub, &payload, &PdWriteAuth(()))?;
+    let out = match flash_pd_session(&hub, &payload, &PdWriteAuth(())) {
+        Ok(v) => v,
+        Err(e) => {
+            if take_backup {
+                ui::note(&format!(
+                    "verified 256 KiB backup is saved at {} — pass `--backup {}` on retry to skip re-dumping",
+                    backup_path.display(),
+                    backup_path.display()
+                ));
+            }
+            return Err(e.into());
+        }
+    };
     let prev = out
         .prev_primary
         .map(fmt_quad)

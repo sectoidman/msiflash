@@ -1,6 +1,5 @@
-//! msiflash — clean-room Linux firmware tool for the MSI MPG 272UX OLED.
-//! Implemented solely from docs/ (the reverse-engineering team's sanitized
-//! handoff); no vendor code or artifacts were consulted.
+//! msiflash — Linux firmware tool for the MSI MPG 272UX OLED.
+//! Implemented from the clean-room protocol documentation in docs/.
 
 pub mod hidraw;
 pub mod hub;
