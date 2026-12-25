@@ -53,9 +53,12 @@ remain gated behind explicit user confirmation and backup verification.
 
 - Monitor: MSI MPG 272UX OLED; EDID product code `0x4CD7`.
 - Scaler: RTD2739 family, runtime scaler-type value `0x47`.
-- USB VID:PID: `1462:3FA4`.
-- Use the HID interface whose report descriptor begins
-  `06 E0 FF 09 01 A1 01 85 05`.
+- USB VID:PID: `1462:3FA4`, USB Interface 0 (`bInterfaceNumber == 00`).
+  On live hardware, Interface 0's HID report descriptor begins
+  `05 01 09 00 A1 01 85 01 ...` and declares Report IDs `0x01`, `0x02`, `0x04`,
+  `0x05`, `0x11`, `0x72`, and `0x30` (do **not** filter for `06 E0 FF`; select
+  by `bInterfaceNumber == 0` and optionally verify Report IDs `0x01` and `0x05`
+  are declared).
 - ISP tunnel: write slave `0x94`, read slave `0x95`.
 - Control port B: write slave `0x6E`, read slave `0x6F` (always responds in normal mode; used to wake control port A).
 - Control port A: write slave `0x6A`, read slave `0x6B` (dormant until awakened by `0x6E` `[71 81 AA 34]`; carries the `CA` dual-slot queries and switches back with `[71 01]`, see §4.1).

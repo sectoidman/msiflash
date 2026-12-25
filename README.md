@@ -30,8 +30,9 @@ RUSTFLAGS="-C target-feature=+crt-static" \
 ```
 
 Dependencies: `nusb` (pure-Rust USB control transfers), `clap`, `sha2`, `crc`,
-`serde_json`, `libc`. The hidraw transport is hand-rolled over libc
-(open/poll/read/write + sysfs enumeration) for exact spec timeout semantics.
+`serde_json`, `libc`, `indicatif`, `console`. The hidraw transport is
+hand-rolled over libc (open/poll/read/write + sysfs enumeration) for exact spec
+timeout semantics.
 
 ## Unprivileged access (udev)
 
@@ -49,25 +50,30 @@ topology (`1462:3FA4` on `2109:2817` Port 4) before any Share-SPI access.
 ## Usage
 
 ```sh
-msiflash scaler backup scaler.bin     # 8 MiB dump + scaler.json sidecar + scaler.edid (~18 min)
-msiflash scaler inspect               # live CA query, bank-0 A/B table, slot flags
-msiflash scaler flash FW.021.bin --backup scaler.bin
-                                      # gated: type FLASH at the prompt (or --yes)
+systemd-inhibit --what=sleep:idle msiflash scaler backup scaler.bin
+                                      # 8 MiB dump + scaler.bin.json + scaler.bin.edid (~18 min)
+msiflash scaler inspect               # live CA query, bank-0 A/B table, slot flags (enters ISP; may briefly reset display)
+systemd-inhibit --what=sleep:idle msiflash scaler flash FW.021.bin --backup scaler.bin
+                                      # gated: type FLASH at the prompt (or --yes); ~11-12 min
 
-msiflash hub backup hub.bin           # 256 KiB dump + hub.json sidecar
+msiflash hub backup hub.bin           # 256 KiB dump + hub.bin.json sidecar
 msiflash hub info                     # chip ID, RDSR, headers, PD versions/CRCs
 msiflash hub check-image pd_0721.bin  # offline VL103R image validation for fwupd
 
 msiflash mcu info                     # APROM/LDROM versions, checksum, PDID
 msiflash mcu ldrom-info               # read-only LDROM round-trip (reboots MCU, no flash writes)
 msiflash mcu flash MPG272URX_UART_ALED_M22_V6_1.bin
+                                      # also auto-recovers if already in LDROM (0416:3f00)
 ```
 
 Backups refuse to overwrite existing files. Every dump gets a SHA-256 and a
-machine-readable JSON sidecar recording each validation check; a dump is only
-labelled a validated rollback image when every spec check passes. All
-`1462:3FA4` operations take an advisory `flock`
-(`/tmp/msiflash-1462-3fa4.lock`) so only one session drives the monitor.
+machine-readable JSON sidecar (`<dump>.json`) recording each validation check;
+a dump is only labelled a validated rollback image when every spec check
+passes. All `1462:3FA4` operations take an advisory `flock`
+(`$XDG_RUNTIME_DIR/msiflash-1462-3fa4.lock`, fallback
+`/tmp/msiflash-<uid>-1462-3fa4.lock`, mode `0600`) so only one session drives
+the monitor. Run long scaler backups/flashes under `systemd-inhibit
+--what=sleep:idle` so the host does not suspend mid-operation.
 
 ### Write gates
 
@@ -112,6 +118,7 @@ labelled a validated rollback image when every spec check passes. All
    live-confirmed by the RE team; this implementation has not yet been
    exercised on hardware.
 
-Live runs change runtime controller state even when read-only; run them
-deliberately, on a clean power-cycled target, and power-cycle after ISP
-sessions per spec §13.
+Live runs change runtime controller state even when read-only (`scaler inspect`
+and `scaler backup` briefly halt the RTD2739 scaler MCU in ISP mode, which may
+cause the monitor to briefly blank or reset); run them deliberately, on a clean
+power-cycled target, and power-cycle after ISP sessions per spec §13.

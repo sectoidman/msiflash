@@ -6,13 +6,14 @@
 //! any fwupd write.
 
 use crate::hidraw;
+use crate::ui;
 use crate::util::{self, be16, err, le16, Result, Sidecar};
 use crc::{Algorithm, Crc, CRC_16_USB};
 use nusb::transfer::{ControlIn, ControlType, Recipient};
 use nusb::{DeviceInfo, MaybeFuture};
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const FLASH_SIZE: u32 = 0x40000; // 256 KiB
@@ -191,6 +192,7 @@ pub fn dump_validated(checks: &serde_json::Value) -> bool {
 // ---------------------------------------------------------------------------
 
 struct UsbDev {
+    syspath: PathBuf,
     vid: u16,
     pid: u16,
     devpath: String,
@@ -198,38 +200,50 @@ struct UsbDev {
     devnum: u8,
 }
 
-fn usb_devices() -> Vec<UsbDev> {
+fn read_usb_dev(p: &Path) -> Option<UsbDev> {
+    let rd16 = |f: &str| {
+        fs::read_to_string(p.join(f))
+            .ok()
+            .and_then(|s| u16::from_str_radix(s.trim(), 16).ok())
+    };
+    let rd8 = |f: &str| {
+        fs::read_to_string(p.join(f))
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+    };
+    let (vid, pid) = (rd16("idVendor")?, rd16("idProduct")?);
+    let devpath = fs::read_to_string(p.join("devpath")).ok()?;
+    Some(UsbDev {
+        syspath: p.to_path_buf(),
+        vid,
+        pid,
+        devpath: devpath.trim().into(),
+        busnum: rd8("busnum").unwrap_or(0),
+        devnum: rd8("devnum").unwrap_or(0),
+    })
+}
+
+fn usb_devices_in(root: &Path) -> Vec<UsbDev> {
     let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir("/sys/bus/usb/devices") else {
+    let Ok(rd) = fs::read_dir(root) else {
         return out;
     };
     for ent in rd.flatten() {
-        let p = ent.path();
-        let rd16 = |f: &str| fs::read_to_string(p.join(f)).ok().and_then(|s| u16::from_str_radix(s.trim(), 16).ok());
-        let rd8 = |f: &str| fs::read_to_string(p.join(f)).ok().and_then(|s| s.trim().parse::<u8>().ok());
-        let (Some(vid), Some(pid)) = (rd16("idVendor"), rd16("idProduct")) else {
-            continue;
-        };
-        let Ok(devpath) = fs::read_to_string(p.join("devpath")) else {
-            continue;
-        };
-        out.push(UsbDev {
-            vid,
-            pid,
-            devpath: devpath.trim().into(),
-            busnum: rd8("busnum").unwrap_or(0),
-            devnum: rd8("devnum").unwrap_or(0),
-        });
+        if let Some(d) = read_usb_dev(&ent.path()) {
+            out.push(d);
+        }
     }
     out
 }
 
 /// The monitor's 1462:3FA4 must sit downstream of the VL817 USB2 hub
-/// (2109:2817) Port 4, and the USB3 companion (2109:0817) must share the
-/// same physical port path. Generic VIA VID:PIDs are shared by unrelated
-/// hubs — refuse without this topology (spec §1 rule 3, HANDOFF §3).
-fn verify_topology() -> Result<UsbDev> {
-    let devs = usb_devices();
+/// (2109:2817) Port 4, and the USB3 companion (2109:0817) is resolved via the
+/// Linux kernel sysfs peer symlink `<hub2>/port/peer/device` (because xHCI
+/// USB2 and USB3 root hubs commonly assign different root port numbers).
+/// Generic VIA VID:PIDs are shared by unrelated hubs — refuse without this
+/// topology (spec §1 rule 3, §2, HANDOFF §3).
+fn verify_topology_in(root: &Path) -> Result<UsbDev> {
+    let devs = usb_devices_in(root);
     let mon = devs
         .iter()
         .find(|d| d.vid == 0x1462 && d.pid == 0x3FA4)
@@ -243,22 +257,41 @@ fn verify_topology() -> Result<UsbDev> {
     }
     let hub2 = devs
         .iter()
-        .find(|d| d.vid == 0x2109 && d.pid == 0x2817 && d.devpath == parent_dp)
+        .find(|d| {
+            d.vid == 0x2109
+                && d.pid == 0x2817
+                && d.busnum == mon.busnum
+                && d.devpath == parent_dp
+        })
         .ok_or_else(|| err("monitor's parent hub is not 2109:2817 — refusing generic VIA access"))?;
-    let hub3 = devs
-        .iter()
-        .find(|d| d.vid == 0x2109 && d.pid == 0x0817 && d.devpath == hub2.devpath)
-        .ok_or_else(|| err("no 2109:0817 USB3 companion at the same port path"))?;
-    if !devs.iter().any(|d| d.vid == 0x2109 && d.pid == 0x8817 && d.devpath == format!("{parent_dp}.5")) {
-        eprintln!("warning: billboard 2109:8817 not found at Port 5 (topology partially confirmed)");
+    let peer_link = hub2.syspath.join("port/peer/device");
+    let peer_path = fs::canonicalize(&peer_link).map_err(|e| {
+        err(format!(
+            "no USB3 companion peer at {} ({e}; is the monitor connected over USB 3.0?)",
+            peer_link.display()
+        ))
+    })?;
+    let hub3 = read_usb_dev(&peer_path)
+        .filter(|d| d.vid == 0x2109 && d.pid == 0x0817)
+        .ok_or_else(|| {
+            err(format!(
+                "USB peer at {} is not VL817 USB3 hub 2109:0817",
+                peer_path.display()
+            ))
+        })?;
+    if !devs.iter().any(|d| {
+        d.vid == 0x2109
+            && d.pid == 0x8817
+            && d.busnum == hub2.busnum
+            && d.devpath == format!("{parent_dp}.5")
+    }) {
+        ui::warn("billboard 2109:8817 not found at Port 5 (topology partially confirmed)");
     }
-    Ok(UsbDev {
-        vid: hub3.vid,
-        pid: hub3.pid,
-        devpath: hub3.devpath.clone(),
-        busnum: hub3.busnum,
-        devnum: hub3.devnum,
-    })
+    Ok(hub3)
+}
+
+fn verify_topology() -> Result<UsbDev> {
+    verify_topology_in(Path::new("/sys/bus/usb/devices"))
 }
 
 // ---------------------------------------------------------------------------
@@ -315,10 +348,10 @@ impl Hub {
         Ok(self.ctrl_in(0xC1, 0x0005, 0, 1)?[0])
     }
 
-    /// JEDEC ID via the general opcode encoding (0x9F at address 0).
+    /// SPI Read Flash ID (`RDID`, 0x9F, wLength=4 per docs/usb-c-hub/protocol.md §5.1).
     pub fn jedec(&self) -> io::Result<Vec<u8>> {
         let (v, i) = spi_addr(0, 0x9F);
-        self.ctrl_in(0xC4, v, i, 3)
+        self.ctrl_in(0xC4, v, i, 4)
     }
 
     pub fn spi_read(&self, addr: u32, len: u8) -> io::Result<Vec<u8>> {
@@ -331,33 +364,47 @@ impl Hub {
 
     pub fn read_full(&self) -> io::Result<Vec<u8>> {
         let mut out = Vec::with_capacity(FLASH_SIZE as usize);
+        let pb = ui::bytes_bar(FLASH_SIZE as u64, "Share-SPI");
         for addr in (0..FLASH_SIZE).step_by(64) {
             out.extend_from_slice(&self.spi_read(addr, 64)?);
-            if (addr + 64) % 0x10000 == 0 {
-                eprintln!("hub backup: {} / 256 KiB", out.len() / 1024);
-            }
+            pb.inc(64);
         }
+        pb.finish_and_clear();
         Ok(out)
     }
 }
 
+fn fmt_quad(v: u32) -> String {
+    format!(
+        "{}.{}.{}.{} ({v:#010x})",
+        v >> 24,
+        (v >> 16) & 0xFF,
+        (v >> 8) & 0xFF,
+        v & 0xFF
+    )
+}
+
 pub fn backup(out: &Path) -> Result<()> {
-    let sidecar_path = out.with_extension("json");
+    let sidecar_path = util::append_ext(out, ".json");
     for p in [out, &sidecar_path] {
         if p.exists() {
             return Err(err(format!("refusing to overwrite existing {}", p.display())).into());
         }
     }
     let _lock = hidraw::session_lock()?;
+    let sp = ui::spinner("Verifying VL817 USB topology & SPI flash identity…");
     let hub = Hub::open()?;
     let rdsr = hub.rdsr()?;
     if rdsr & 0x03 != 0 {
+        sp.finish_and_clear();
         return Err(err(format!("SPI status {rdsr:#04x} busy — another operation in progress?")).into());
     }
     let jedec = hub.jedec()?;
     if jedec[..2] != [0xC8, 0x40] {
+        sp.finish_and_clear();
         return Err(err(format!("SPI JEDEC {:02x?} != GD25Q20C prefix C8 40", jedec)).into());
     }
+    sp.finish_and_clear();
     let dump = hub.read_full()?;
     let mut checks = validate_dump(&dump)?;
     checks["chip_id"] = serde_json::json!([0x38, 0x35]);
@@ -367,10 +414,23 @@ pub fn backup(out: &Path) -> Result<()> {
     let sidecar = Sidecar::new("vl817-vl103r-share-spi", &dump, validated, checks);
     util::write_new(out, &dump)?;
     util::write_new(&sidecar_path, serde_json::to_vec_pretty(&sidecar)?.as_slice())?;
-    println!("hub backup: {} bytes, sha256 {}", dump.len(), sidecar.sha256);
-    println!("sidecar: {}", sidecar_path.display());
+    let status = if validated {
+        ui::badge_ok("validated (both hub & PD copies verified)")
+    } else {
+        ui::badge_err("validation FAILED — inspect sidecar")
+    };
+    ui::card(
+        "VL817 + VL103R · Share-SPI Backup",
+        &[
+            ("Output", ui::bold(out.display())),
+            ("Sidecar", sidecar_path.display().to_string()),
+            ("Size", format!("{} bytes (256 KiB)", ui::commas(dump.len()))),
+            ("SHA-256", ui::accent(&sidecar.sha256)),
+            ("SPI Flash", format!("JEDEC {}  RDSR {rdsr:#04x}", ui::hex_spaced(&jedec))),
+            ("Status", status),
+        ],
+    );
     if validated {
-        println!("validated: both hub copies and both PD copies verified");
         Ok(())
     } else {
         Err(err("backup saved but validation FAILED — see sidecar; do not authorize writes").into())
@@ -379,35 +439,114 @@ pub fn backup(out: &Path) -> Result<()> {
 
 pub fn info() -> Result<()> {
     let _lock = hidraw::session_lock()?;
+    let sp = ui::spinner("Reading VL817 registers, headers & VL103R PD slots…");
     let hub = Hub::open()?;
-    println!("chip ID: 0xF88E={:#04x} 0xF88F={:#04x} (VL817)", hub.reg_read(0xF88E)?, hub.reg_read(0xF88F)?);
-    println!("RDSR: {:#04x}", hub.rdsr()?);
-    println!("JEDEC: {} (GD25Q20C)", util::hex(&hub.jedec()?));
+    let id_e = hub.reg_read(0xF88E)?;
+    let id_f = hub.reg_read(0xF88F)?;
+    let rdsr = hub.rdsr()?;
+    let jedec = hub.jedec()?;
     let hd1 = parse_hub_header(&hub.spi_read(0x00000, 32)?)?;
     let hd2 = parse_hub_header(&hub.spi_read(0x01000, 32)?)?;
-    println!("HD1 @0x00000: dev_id={:#06x} fw@{:#x}+{:#x} crc_ok={} next_ptr={:#04x}", hd1.dev_id, hd1.usb3_fw_addr, hd1.usb3_fw_sz, hd1.crc_ok, hd1.next_ptr);
-    println!("HD2 @0x01000: dev_id={:#06x} fw@{:#x}+{:#x} crc_ok={} prev_ptr={:#04x}", hd2.dev_id, hd2.usb3_fw_addr, hd2.usb3_fw_sz, hd2.crc_ok, hd2.prev_ptr);
-    for (name, base) in [("primary", PD_PRIMARY), ("fallback", PD_FALLBACK)] {
+    let mut pd_slots = Vec::new();
+    for (name, base) in [("PD Primary", PD_PRIMARY), ("PD Fallback", PD_FALLBACK)] {
         let mut slot = Vec::with_capacity(PD_SLOT_SIZE);
         for off in (0..PD_SLOT_SIZE as u32).step_by(64) {
             slot.extend_from_slice(&hub.spi_read(base + off, 64)?);
         }
-        let p = pd_info(&slot)?;
-        println!(
-            "PD {name} @{base:#07x}: fwver={:#010x} vid={:#06x} pid={:#06x} CRC-16/USB stored={:#06x} calc={:#06x} ok={} tag={}",
-            p.fwver, p.vid, p.pid, p.crc_stored, p.crc_calc, p.crc_ok, p.tag_found
-        );
+        pd_slots.push((name, base, pd_info(&slot)?));
     }
-    println!("note: VL103R PD updates are handled by fwupd (VIA Labs plugin); take a verified `msiflash hub backup` first");
+    sp.finish_and_clear();
+
+    let crc_badge = |ok: bool| if ok { ui::badge_ok("CRC") } else { ui::badge_err("CRC") };
+    let mut rows = vec![
+        ("Chip ID", format!("0xF88E={id_e:#04x}  0xF88F={id_f:#04x}  {}", ui::dim("(VL817)"))),
+        ("SPI Flash", format!("JEDEC {}  {}  RDSR={rdsr:#04x}", ui::hex_spaced(&jedec), ui::dim("(GD25Q20C)"))),
+        (
+            "HD1 @0x00000",
+            format!(
+                "dev={:#06x}  fw@{:#07x}+{:#x}  next={:#04x}  {}",
+                hd1.dev_id, hd1.usb3_fw_addr, hd1.usb3_fw_sz, hd1.next_ptr, crc_badge(hd1.crc_ok)
+            ),
+        ),
+        (
+            "HD2 @0x01000",
+            format!(
+                "dev={:#06x}  fw@{:#07x}+{:#x}  prev={:#04x}  {}",
+                hd2.dev_id, hd2.usb3_fw_addr, hd2.usb3_fw_sz, hd2.prev_ptr, crc_badge(hd2.crc_ok)
+            ),
+        ),
+    ];
+    for (name, base, p) in pd_slots {
+        let tag = if p.tag_found { ui::badge_ok("tag") } else { ui::badge_err("tag") };
+        rows.push((
+            name,
+            format!(
+                "@{base:#07x}  {}  crc={:#06x} {}  {tag}",
+                ui::accent(fmt_quad(p.fwver)),
+                p.crc_calc,
+                crc_badge(p.crc_ok)
+            ),
+        ));
+    }
+    ui::card("VL817 + VL103R · USB-C Hub & PD", &rows);
+    ui::note("VL103R PD updates are handled by fwupd (VIA Labs plugin); take a verified `msiflash hub backup` first");
     Ok(())
 }
 
 pub fn check_image(path: &Path) -> Result<()> {
     let img = fs::read(path)?;
     let p = validate_pd_image(&img)?;
-    println!(
-        "PD image OK: {} bytes, fwver={:#010x}, CRC-16/USB={:#06x}, board tag present",
-        img.len(), p.fwver, p.crc_calc
+    ui::card(
+        "VL103R · PD Image Validation",
+        &[
+            ("File", ui::bold(path.display())),
+            ("Size", format!("{} bytes (32 KiB)", ui::commas(img.len()))),
+            ("Version", ui::accent(fmt_quad(p.fwver))),
+            ("VID:PID", format!("{:04x}:{:04x}", p.vid, p.pid)),
+            ("CRC-16/USB", format!("{:#06x}  {}", p.crc_calc, ui::badge_ok("matches stored"))),
+            ("Board Tag", ui::badge_ok("present")),
+        ],
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn mk_usb(root: &Path, name: &str, vid: &str, pid: &str, bus: u8, dev: u8, dp: &str) -> PathBuf {
+        let d = root.join(name);
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("idVendor"), format!("{vid}\n")).unwrap();
+        fs::write(d.join("idProduct"), format!("{pid}\n")).unwrap();
+        fs::write(d.join("busnum"), format!("{bus}\n")).unwrap();
+        fs::write(d.join("devnum"), format!("{dev}\n")).unwrap();
+        fs::write(d.join("devpath"), format!("{dp}\n")).unwrap();
+        d
+    }
+
+    #[test]
+    fn xhci_peer_symlink_pairs_differing_root_ports() {
+        let tmp = std::env::temp_dir().join(format!("msiflash-usb-topo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        // Model real xHCI layout: USB2 hub 1-2.1 (devpath 2.1) <-> USB3 hub 2-9.1 (devpath 9.1)
+        let hub2 = mk_usb(&tmp, "1-2.1", "2109", "2817", 1, 32, "2.1");
+        let hub3 = mk_usb(&tmp, "2-9.1", "2109", "0817", 2, 38, "9.1");
+        mk_usb(&tmp, "1-2.1.4", "1462", "3fa4", 1, 43, "2.1.4");
+        mk_usb(&tmp, "1-2.1.5", "2109", "8817", 1, 35, "2.1.5");
+        // An unrelated third-party VIA USB3 hub with matching devpath 2.1 must NOT be chosen
+        mk_usb(&tmp, "2-2.1", "2109", "0817", 2, 99, "2.1");
+        fs::create_dir_all(hub2.join("port/peer")).unwrap();
+        symlink(&hub3, hub2.join("port/peer/device")).unwrap();
+
+        let got = verify_topology_in(&tmp).unwrap();
+        assert_eq!((got.busnum, got.devnum, got.devpath.as_str()), (2, 38, "9.1"));
+
+        // Removing the peer symlink must refuse rather than fall back to unrelated hub
+        fs::remove_file(hub2.join("port/peer/device")).unwrap();
+        assert!(verify_topology_in(&tmp).is_err());
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

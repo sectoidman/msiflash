@@ -53,6 +53,12 @@ Live USB devices exposed by the monitor:
 | `2109:2817` | USB 2.0 High Speed | `8.33` | VIA Labs VL817 USB 2.0 Hub (Port 4 -> `1462:3FA4`, Port 5 -> `2109:8817`) |
 | `2109:8817` | USB 2.0 High Speed | `0.01` | VIA Labs USB Billboard Device (VL103R PD controller; serial `0000000000000001`) |
 
+On Linux xHCI hosts, the USB 2.0 (`2109:2817`) and USB 3.0 (`2109:0817`)
+companion hubs sit on different root hubs whose root port numbers commonly
+differ (so their `devpath` strings do not match). Pair `2109:2817` to its exact
+physical `2109:0817` companion via the Linux kernel sysfs peer symlink
+`/sys/bus/usb/devices/<hub2>/port/peer/device`.
+
 - Shared SPI flash: GigaDevice 2 Mbit / 256 KiB SPI NOR (`GD25Q20C`, JEDEC
   prefix `C8 40`, 4 KiB sector erase `0x20`, chip erase `0xC7`, page size 256 B).
 - Live SPI status register (`RDSR` opcode `0x05`): `0x00` (unprotected).
@@ -132,6 +138,7 @@ wIndex = ((A << 8) & 0xFF00) | ((A >> 8) & 0x00FF)
 |---|---:|---:|---|---|---:|---|
 | Read hub register `R` | `0xC0` | `R >> 8` | `R & 0xFF` | `0x0000` | `1` | VL817 chip ID: `0xF88E == 0x38` and `0xF88F == 0x35` |
 | SPI Read Status (`RDSR`) | `0xC0` | `0xC1` | `0x0005` | `0x0000` | `1` | Bit 0 = WIP, Bit 1 = WEL; idle when `(status & 0x03) == 0` |
+| SPI Read Flash ID (`RDID`, `0x9F`) | `0xC0` | `0xC4` | `0x009F` | `0x0000` | `4` | Per public LGPL `fwupd` `plugins/vli/fu-vli-device.c` (`0xC0 \| (read_id_sz * 2)`, `read_id_sz = 2`); `GD25Q20C` prefix `C8 40` |
 | SPI Read Data (`0x03`) | `0xC0` | `0xC4` | `((A>>8)&0xFF00)\|0x03` | `((A<<8)&0xFF00)\|((A>>8)&0xFF)` | `1..64` | Read in 64-byte chunks across `0x00000..0x3FFFF` |
 
 ### 5.2 Write operations (CONFIRMED LIVE on `0x20000–0x27FFF` VL103R primary slot)

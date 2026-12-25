@@ -1,11 +1,13 @@
 //! NUC1261SE4AE control/ALED/UART MCU (docs/aled-uart/protocol.md).
 //!
 //! APROM-mode queries (report 0x01 on 1462:3FA4), read-only LDROM round-trip,
-//! and gated APROM-only NuMicro ISP update. LDROM and CONFIG0/CONFIG1 are
-//! never written; CMD_ERASE_ALL is deliberately not implemented.
+//! and gated APROM-only NuMicro ISP update (including direct LDROM recovery
+//! when 0416:3F00 is already present). LDROM and CONFIG0/CONFIG1 are never
+//! written; CMD_ERASE_ALL is deliberately not implemented.
 
 use crate::hidraw::{self, HidIo, Hidraw};
-use crate::scaler::{Tunnel, DESC_PREFIX, PID, VID};
+use crate::scaler::{Tunnel, IFACE, PID, REQUIRED_REPORT_IDS, VID};
+use crate::ui;
 use crate::util::{self, be32, err, le16, le32, Result};
 use std::fs;
 use std::io;
@@ -21,7 +23,10 @@ pub const MODEL_INDEX: u8 = 0xAF; // MPG 272UX / 272URX OLED
 
 const APROM_TIMEOUT: Duration = Duration::from_millis(1000);
 const LDROM_TIMEOUT: Duration = Duration::from_millis(1000);
+const PROG_TIMEOUT: Duration = Duration::from_secs(10); // continuation flash writes
 const ERASE_TIMEOUT: Duration = Duration::from_secs(25); // packet 0 erases APROM
+const CONNECT_RETRIES: u32 = 5;
+const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(200);
 
 // ---------------------------------------------------------------------------
 // APROM-mode queries (report ID 0x01)
@@ -38,7 +43,10 @@ pub fn aprom_query(io: &mut dyn HidIo, cmd: u8) -> io::Result<[u8; 64]> {
     let mut r = [0u8; 64];
     let n = io.read(&mut r, APROM_TIMEOUT)?;
     if n != 64 || r[0] != 0x01 || r[1] != 0x5A {
-        return Err(err(format!("bad APROM query response (n={n}, id={:#04x}, ack={:#04x})", r[0], r[1])));
+        return Err(err(format!(
+            "bad APROM query response (n={n}, id={:#04x}, ack={:#04x})",
+            r[0], r[1]
+        )));
     }
     Ok(r)
 }
@@ -77,20 +85,29 @@ pub struct ApromImage {
 
 pub fn validate_aprom(img: &[u8]) -> io::Result<ApromImage> {
     if img.len() > MAX_APROM || img.len() < 0x100 {
-        return Err(err(format!("APROM image size {} outside 0x100..={MAX_APROM}", img.len())));
+        return Err(err(format!(
+            "APROM image size {} outside 0x100..={MAX_APROM}",
+            img.len()
+        )));
     }
     let sp = le32(&img[0..4]);
     if !(0x20000000..=0x20005000).contains(&sp) || !sp.is_multiple_of(4) {
-        return Err(err(format!("initial SP {sp:#010x} not in SRAM 0x20000000..0x20005000")));
+        return Err(err(format!(
+            "initial SP {sp:#010x} not in SRAM 0x20000000..0x20005000"
+        )));
     }
     let reset = le32(&img[4..8]);
     if reset & 1 == 0 || (reset & !1) >= img.len() as u32 {
-        return Err(err(format!("Reset_Handler {reset:#010x} not a Thumb address within APROM")));
+        return Err(err(format!(
+            "Reset_Handler {reset:#010x} not a Thumb address within APROM"
+        )));
     }
     for off in (8..0x40).step_by(4) {
         let v = le32(&img[off..off + 4]);
         if v != 0 && v & 1 == 0 {
-            return Err(err(format!("exception vector at {off:#x} lacks Thumb bit")));
+            return Err(err(format!(
+                "exception vector at {off:#x} lacks Thumb bit"
+            )));
         }
     }
     // Model-index scan: "Inde" + model byte; version byte follows at +8.
@@ -101,17 +118,26 @@ pub fn validate_aprom(img: &[u8]) -> io::Result<ApromImage> {
             break;
         }
     }
-    let (model_index, version) =
-        found.ok_or_else(|| err("no \"Inde\" signature with model index 0xAF (MPG 272UX/272URX)"))?;
+    let (model_index, version) = found
+        .ok_or_else(|| err("no \"Inde\" signature with model index 0xAF (MPG 272UX/272URX)"))?;
     // USB device descriptor: 18-byte descriptor (0x12, type 0x01) carrying
     // VID 0x1462 / PID 0x3FA4 at descriptor offset 8..11.
     let desc_ok = img.windows(12).any(|w| {
-        w[0] == 0x12 && w[1] == 0x01 && w[8] == 0x62 && w[9] == 0x14 && w[10] == 0xA4 && w[11] == 0x3F
+        w[0] == 0x12
+            && w[1] == 0x01
+            && w[8] == 0x62
+            && w[9] == 0x14
+            && w[10] == 0xA4
+            && w[11] == 0x3F
     });
     if !desc_ok {
         return Err(err("no 1462:3FA4 USB device descriptor found in image"));
     }
-    Ok(ApromImage { version, model_index, len: img.len() })
+    Ok(ApromImage {
+        version,
+        model_index,
+        len: img.len(),
+    })
 }
 
 pub fn aprom_sum16(img: &[u8]) -> u16 {
@@ -139,7 +165,9 @@ pub fn packet_checksum(p: &[u8; 64]) -> u16 {
 
 pub fn verify_response(req: &[u8; 64], resp: &[u8; 64]) -> io::Result<()> {
     if le16(&resp[0..2]) != packet_checksum(req) {
-        return Err(err("LDROM response checksum mismatch — aborting (no guessed resend)"));
+        return Err(err(
+            "LDROM response checksum mismatch — aborting (no guessed resend)",
+        ));
     }
     if resp[2..4] != [0, 0] {
         return Err(err("LDROM response reserved bytes nonzero"));
@@ -176,12 +204,24 @@ impl<'a> Ldrom<'a> {
         Ok(r)
     }
 
+    /// Retry `CMD_CONNECT` several times on timeout to tolerate USB enumeration
+    /// settle time; checksum/framing/other errors abort immediately.
     pub fn connect(&mut self) -> io::Result<()> {
-        self.exchange(0xAE, &[], LDROM_TIMEOUT).map(|_| ())
+        for attempt in 0..CONNECT_RETRIES {
+            match self.exchange(0xAE, &[], LDROM_TIMEOUT) {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::TimedOut && attempt + 1 < CONNECT_RETRIES => {
+                    sleep(CONNECT_RETRY_DELAY);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        unreachable!()
     }
 
     pub fn sync(&mut self) -> io::Result<()> {
-        self.exchange(0xA4, &self.packno.to_le_bytes(), LDROM_TIMEOUT).map(|_| ())
+        self.exchange(0xA4, &self.packno.to_le_bytes(), LDROM_TIMEOUT)
+            .map(|_| ())
     }
 
     pub fn fwver(&mut self) -> io::Result<u8> {
@@ -212,14 +252,27 @@ impl<'a> Ldrom<'a> {
         payload.extend_from_slice(&0u32.to_le_bytes()); // start_addr = 0
         payload.extend_from_slice(&(img.len() as u32).to_le_bytes());
         payload.extend_from_slice(&img[..48]);
-        self.exchange(0xA0, &payload, ERASE_TIMEOUT)?;
+        let sp = ui::spinner("Erasing APROM & writing first 48 B (up to 25 s)…");
+        let r0 = self.exchange(0xA0, &payload, ERASE_TIMEOUT);
+        sp.finish_and_clear();
+        r0?;
+        let pb = ui::bytes_bar(img.len() as u64, "APROM");
+        pb.set_position(48);
         let mut off = 48;
         let mut last = [0u8; 64];
         while off < img.len() {
             let n = (img.len() - off).min(56);
-            last = self.exchange(0x00000000, &img[off..off + n], LDROM_TIMEOUT)?;
+            last = match self.exchange(0x00000000, &img[off..off + n], PROG_TIMEOUT) {
+                Ok(r) => r,
+                Err(e) => {
+                    pb.finish_and_clear();
+                    return Err(e);
+                }
+            };
             off += n;
+            pb.set_position(off as u64);
         }
+        pb.finish_and_clear();
         let sum = le16(&last[8..10]);
         if sum != aprom_sum16(img) {
             return Err(err(format!(
@@ -243,33 +296,145 @@ fn scaler_probe(io: &mut dyn HidIo) -> io::Result<()> {
     t.control_restore()
 }
 
-fn enter_ldrom(io: &mut dyn HidIo) -> Result<Hidraw> {
+/// Send 0xA0 bootloader entry, close the old 1462:3FA4 handle before waiting,
+/// and wait for 0416:3F00 to become accessible.
+fn enter_ldrom(mut hid: Hidraw) -> Result<Hidraw> {
     let mut pkt = [0u8; 64];
     pkt[0] = 0x01;
     pkt[1] = 0xA0;
-    io.write(&pkt)?;
+    hid.write(&pkt)?;
+    drop(hid);
     sleep(Duration::from_secs(2));
-    let info = hidraw::wait_for(LDROM_VID, LDROM_PID, None, Duration::from_secs(10))?;
-    Ok(Hidraw::open(&info)?)
+    Ok(hidraw::wait_and_open(
+        LDROM_VID,
+        LDROM_PID,
+        None,
+        &[],
+        Duration::from_secs(10),
+    )?)
 }
 
-fn return_to_aprom(ld: &mut Ldrom) -> Result<Hidraw> {
+/// Read-only LDROM query session: always emits `CMD_RUN_APROM` on both success
+/// and failure so the MCU is never stranded in LDROM.
+pub(crate) fn ldrom_query_and_return(io: &mut dyn HidIo) -> io::Result<(u8, u32, u32, u32)> {
+    let mut ld = Ldrom::new(io);
+    let res = (|| -> io::Result<(u8, u32, u32, u32)> {
+        ld.connect()?;
+        ld.sync()?;
+        let fwver = ld.fwver()?;
+        let pdid = ld.devid()?;
+        if pdid != PDID_NUC1261SE4AE {
+            return Err(err(format!("LDROM PDID {pdid:#010x} != NUC1261SE4AE")));
+        }
+        let (config0, config1) = ld.config()?;
+        Ok((fwver, pdid, config0, config1))
+    })();
+    match res {
+        Ok(vals) => {
+            ld.run_aprom()?;
+            Ok(vals)
+        }
+        Err(e) => {
+            let _ = ld.run_aprom();
+            Err(e)
+        }
+    }
+}
+
+/// LDROM flash session: validates PDID, CONFIG0 (CBS/DFEN), and CONFIG1 size
+/// limit before writing. On pre-write failure in normal mode (`!recovery_mode`),
+/// returns to APROM so the MCU isn't stranded. On mid-write failure, leaves the
+/// MCU in LDROM `0416:3F00` so the operator can immediately re-flash.
+pub(crate) fn ldrom_flash_and_return(
+    io: &mut dyn HidIo,
+    img: &[u8],
+    recovery_mode: bool,
+) -> io::Result<u16> {
+    let mut ld = Ldrom::new(io);
+    let pre = (|| -> io::Result<(u32, u32)> {
+        ld.connect()?;
+        ld.sync()?;
+        let ld_pdid = ld.devid()?;
+        if ld_pdid != PDID_NUC1261SE4AE {
+            return Err(err(format!("LDROM PDID {ld_pdid:#010x} mismatch — refusing")));
+        }
+        let (config0, config1) = ld.config()?;
+        if (config0 & 0xC0) != 0x40 {
+            return Err(err(format!(
+                "CONFIG0 {config0:#010x}: CBS != 01 (LDROM boot) — cold-boot recovery not confirmed, refusing"
+            )));
+        }
+        if config0 & 1 != 0 {
+            return Err(err(format!(
+                "CONFIG0 {config0:#010x}: DFEN != 0 — unexpected data-flash layout, refusing"
+            )));
+        }
+        if img.len() > config1 as usize {
+            return Err(err(format!(
+                "image {} bytes exceeds CONFIG1 APROM limit {config1}",
+                img.len()
+            )));
+        }
+        Ok((config0, config1))
+    })();
+    let (config0, config1) = match pre {
+        Ok(c) => c,
+        Err(e) => {
+            if !recovery_mode {
+                let _ = ld.run_aprom();
+            }
+            return Err(e);
+        }
+    };
+    ui::step(&format!(
+        "CONFIG0={config0:#010x}  CONFIG1={config1:#010x}  ·  streaming {} bytes…",
+        ui::commas(img.len())
+    ));
+    let dev_sum = ld.update_aprom(img).inspect_err(|_| {
+        ui::warn("APROM update failed mid-stream; MCU remains in LDROM (0416:3f00) — re-run `msiflash mcu flash` to recover");
+    })?;
     ld.run_aprom()?;
-    let info = hidraw::wait_for(VID, PID, Some(DESC_PREFIX), Duration::from_secs(15))?;
-    Ok(Hidraw::open(&info)?)
+    Ok(dev_sum)
+}
+
+fn fmt_ver(v: u8) -> String {
+    format!("V{}.{} ({v:#04x})", v >> 4, v & 0xF)
 }
 
 pub fn info() -> Result<()> {
     let _lock = hidraw::session_lock()?;
-    let dev = hidraw::find(VID, PID, Some(DESC_PREFIX))?;
+    let dev = match hidraw::find(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS) {
+        Ok(d) => d,
+        Err(e) => {
+            if hidraw::find(LDROM_VID, LDROM_PID, None, &[]).is_ok() {
+                return Err(err(
+                    "1462:3fa4 not found, but MCU is present in LDROM bootloader mode (0416:3f00) — run `msiflash mcu flash <image>` to recover",
+                ).into());
+            }
+            return Err(e.into());
+        }
+    };
     let mut hid = Hidraw::open(&dev)?;
     let b0 = parse_b0(&aprom_query(&mut hid, 0xB0)?);
     let pdid = parse_b2(&aprom_query(&mut hid, 0xB2)?);
-    println!("APROM version: {:#04x} (V{}.{})", b0.aprom_ver, b0.aprom_ver >> 4, b0.aprom_ver & 0xF);
-    println!("board tag: {:#04x}{}", b0.board_tag, if b0.board_tag == 0x22 { " (M22)" } else { "" });
-    println!("LDROM version: {:#04x}", b0.ldrom_ver);
-    println!("APROM checksum: {:#010x}", b0.aprom_checksum);
-    println!("PDID: {pdid:#010x}{}", if pdid == PDID_NUC1261SE4AE { " (NUC1261SE4AE)" } else { " (UNEXPECTED)" });
+    let pdid_str = if pdid == PDID_NUC1261SE4AE {
+        format!("{pdid:#010x}  {}", ui::badge_ok("NUC1261SE4AE"))
+    } else {
+        format!("{pdid:#010x}  {}", ui::badge_err("UNEXPECTED"))
+    };
+    ui::card(
+        "NUC1261SE4AE · Control / ALED / UART MCU",
+        &[
+            ("APROM Version", ui::accent(fmt_ver(b0.aprom_ver))),
+            (
+                "Board Tag",
+                format!("{:#04x}{}", b0.board_tag, if b0.board_tag == 0x22 { "  (M22)" } else { "" }),
+            ),
+            ("LDROM Version", format!("{:#04x}", b0.ldrom_ver)),
+            ("APROM Sum16", format!("{:#010x}", b0.aprom_checksum)),
+            ("PDID", pdid_str),
+        ],
+    );
     if pdid != PDID_NUC1261SE4AE {
         return Err(err("unexpected MCU part").into());
     }
@@ -279,49 +444,88 @@ pub fn info() -> Result<()> {
 /// Read-only LDROM round-trip (§4.2a): reboot to bootloader, query, return.
 /// No flash writes; USB re-enumerates, DisplayPort unaffected.
 pub fn ldrom_info(yes: bool) -> Result<()> {
-    util::confirm(
+    ui::confirm_card(
         yes,
-        "LDROM round-trip: reboots the MCU into the Nuvoton bootloader (0416:3f00) and back.\nNo flash writes; USB re-enumerates, DisplayPort video unaffected.\nRequires udev access for 0416:3f00 (see udev/72-msi-mpg272ux.rules).",
+        "Gated Operation · NUC1261 LDROM Round-Trip",
+        &[
+            ("Action", "Reboot MCU into LDROM bootloader (0416:3f00) and back".into()),
+            ("Flash Impact", ui::badge_ok("read-only · zero flash writes")),
+            ("Side Effect", "USB re-enumerates briefly; DisplayPort video unaffected".into()),
+            ("Permissions", "Requires udev access for 0416:3f00 (udev/72-msi-mpg272ux.rules)".into()),
+        ],
     )?;
     let _lock = hidraw::session_lock()?;
-    let dev = hidraw::find(VID, PID, Some(DESC_PREFIX))?;
+    let dev = hidraw::find(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS)?;
     let mut hid = Hidraw::open(&dev)?;
     let b0_before = parse_b0(&aprom_query(&mut hid, 0xB0)?);
     let pdid_before = parse_b2(&aprom_query(&mut hid, 0xB2)?);
 
-    let mut ld_hid = enter_ldrom(&mut hid)?;
-    let mut ld = Ldrom::new(&mut ld_hid);
-    ld.connect()?;
-    ld.sync()?;
-    let fwver = ld.fwver()?;
-    let pdid = ld.devid()?;
-    if pdid != PDID_NUC1261SE4AE {
-        return Err(err(format!("LDROM PDID {pdid:#010x} != NUC1261SE4AE")).into());
-    }
-    let (config0, config1) = ld.config()?;
-    let mut mon = return_to_aprom(&mut ld)?;
+    let sp = ui::spinner("Rebooting MCU into LDROM (0416:3f00) & querying config…");
+    let mut ld_hid = enter_ldrom(hid)?;
+    let query_res = ldrom_query_and_return(&mut ld_hid);
+    drop(ld_hid); // close disconnected LDROM handle before waiting for APROM
+    sp.finish_and_clear();
+    let (fwver, pdid, config0, config1) = query_res?;
+
+    let sp2 = ui::spinner("Waiting for 1462:3fa4 to return & probing scaler bridge…");
+    let mut mon = hidraw::wait_and_open(
+        VID,
+        PID,
+        Some(IFACE),
+        REQUIRED_REPORT_IDS,
+        Duration::from_secs(15),
+    )?;
     let b0_after = parse_b0(&aprom_query(&mut mon, 0xB0)?);
     let pdid_after = parse_b2(&aprom_query(&mut mon, 0xB2)?);
     scaler_probe(&mut mon)?;
+    sp2.finish_and_clear();
 
-    println!("LDROM fwver: {fwver:#04x}");
-    println!("PDID: {pdid:#010x} (NUC1261SE4AE)");
-    println!("CONFIG0: {config0:#010x}  CONFIG1: {config1:#010x}");
     let cbs = (config0 >> 6) & 3;
-    println!("CBS (bits 7:6): {cbs}{}", if cbs == 1 { " — boot from LDROM (cold-boot recovery enabled)" } else { " — UNEXPECTED" });
-    println!("DFEN (bit 0): {}{}", config0 & 1, if config0 & 1 == 0 { " — data flash enabled" } else { " — UNEXPECTED" });
-    println!("max APROM bytes: {config1} ({:#x})", config1);
-    if b0_after.aprom_ver != b0_before.aprom_ver
-        || b0_after.aprom_checksum != b0_before.aprom_checksum
-        || pdid_after != pdid_before
-    {
+    let cbs_str = if cbs == 1 {
+        format!("{cbs}  {}", ui::badge_ok("LDROM boot (cold-boot recovery enabled)"))
+    } else {
+        format!("{cbs}  {}", ui::badge_err("UNEXPECTED"))
+    };
+    let dfen = config0 & 1;
+    let dfen_str = if dfen == 0 {
+        format!("{dfen}  {}", ui::badge_ok("data flash enabled"))
+    } else {
+        format!("{dfen}  {}", ui::badge_err("UNEXPECTED"))
+    };
+    let unchanged = b0_after.aprom_ver == b0_before.aprom_ver
+        && b0_after.aprom_checksum == b0_before.aprom_checksum
+        && pdid_after == pdid_before;
+    let post_str = if unchanged {
+        ui::badge_ok(&format!(
+            "APROM unchanged ({}, {:#06x}) · scaler 0x6E ACK",
+            fmt_ver(b0_after.aprom_ver),
+            b0_after.aprom_checksum
+        ))
+    } else {
+        ui::badge_err("APROM state changed across round-trip")
+    };
+
+    ui::card(
+        "NUC1261SE4AE · LDROM Bootloader",
+        &[
+            ("LDROM fwver", format!("{fwver:#04x}")),
+            ("PDID", format!("{pdid:#010x}  {}", ui::badge_ok("NUC1261SE4AE"))),
+            ("CONFIG0 / 1", format!("{config0:#010x}  /  {config1:#010x}")),
+            ("CBS (7:6)", cbs_str),
+            ("DFEN (bit 0)", dfen_str),
+            ("Max APROM", format!("{} bytes ({config1:#x})", ui::commas(config1 as usize))),
+            ("Post-Boot", post_str),
+        ],
+    );
+    if !unchanged {
         return Err(err("APROM state changed across read-only round-trip — investigate").into());
     }
-    println!("APROM unchanged: version {:#04x}, checksum {:#010x}; scaler 0x6E ACK OK", b0_after.aprom_ver, b0_after.aprom_checksum);
     Ok(())
 }
 
-/// Gated APROM-only update (§4.3). LDROM and CONFIG are never modified.
+/// Gated APROM-only update (§4.3). Supports normal APROM-to-LDROM entry on
+/// `1462:3FA4` AND automatic LDROM recovery when `0416:3F00` is already present.
+/// LDROM and CONFIG are never modified.
 pub fn flash(image_path: &Path, yes: bool) -> Result<()> {
     let img = fs::read(image_path)?;
     let v = validate_aprom(&img)?;
@@ -329,76 +533,105 @@ pub fn flash(image_path: &Path, yes: bool) -> Result<()> {
     let sum = aprom_sum16(&img);
 
     let _lock = hidraw::session_lock()?;
-    let dev = hidraw::find(VID, PID, Some(DESC_PREFIX))?;
-    let mut hid = Hidraw::open(&dev)?;
-    let b0 = parse_b0(&aprom_query(&mut hid, 0xB0)?);
-    let pdid = parse_b2(&aprom_query(&mut hid, 0xB2)?);
-    if pdid != PDID_NUC1261SE4AE {
-        return Err(err(format!("PDID {pdid:#010x} != NUC1261SE4AE — refusing")).into());
-    }
+    let (mut ld_hid, recovery_mode) =
+        if let Ok(dev) = hidraw::find(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS) {
+            let mut hid = Hidraw::open(&dev)?;
+            let b0 = parse_b0(&aprom_query(&mut hid, 0xB0)?);
+            let pdid = parse_b2(&aprom_query(&mut hid, 0xB2)?);
+            if pdid != PDID_NUC1261SE4AE {
+                return Err(err(format!("PDID {pdid:#010x} != NUC1261SE4AE — refusing")).into());
+            }
+            ui::confirm_card(
+                yes,
+                "Gated Operation · NUC1261 APROM Flash",
+                &[
+                    ("Image", format!("{}  ({} bytes)", ui::bold(image_path.display()), ui::commas(img.len()))),
+                    ("SHA-256", sha.clone()),
+                    ("Version", format!("{}  →  {}", fmt_ver(b0.aprom_ver), ui::accent(fmt_ver(v.version)))),
+                    ("Expected Sum16", format!("{sum:#06x}")),
+                    ("Scope", "APROM only · LDROM & CONFIG0/1 are never modified".into()),
+                    ("Warning", ui::badge_warn("One-way — LDROM cannot read back APROM; archive current bin first")),
+                    ("Permissions", "Requires udev access for 0416:3f00 (udev/72-msi-mpg272ux.rules)".into()),
+                ],
+            )?;
+            let sp = ui::spinner("Rebooting MCU into LDROM (0416:3f00)…");
+            let r = enter_ldrom(hid);
+            sp.finish_and_clear();
+            (r?, false)
+        } else if let Ok(ld_dev) = hidraw::find(LDROM_VID, LDROM_PID, None, &[]) {
+            ui::confirm_card(
+                yes,
+                "LDROM Recovery · NUC1261 APROM Flash",
+                &[
+                    ("Device", ui::badge_warn("0416:3f00 LDROM already active (1462:3fa4 absent)")),
+                    ("Image", format!("{}  ({} bytes)", ui::bold(image_path.display()), ui::commas(img.len()))),
+                    ("SHA-256", sha.clone()),
+                    ("Target Version", ui::accent(fmt_ver(v.version))),
+                    ("Expected Sum16", format!("{sum:#06x}")),
+                    ("Scope", "APROM only · LDROM & CONFIG0/1 are never modified".into()),
+                ],
+            )?;
+            (Hidraw::open(&ld_dev)?, true)
+        } else {
+            return Err(err(
+                "neither 1462:3fa4 (APROM) nor 0416:3f00 (LDROM recovery) hidraw device found",
+            )
+            .into());
+        };
 
-    util::confirm(
-        yes,
-        &format!(
-            "NUC1261 APROM update (APROM only; LDROM/CONFIG never touched)\n  image: {} ({} bytes)\n  sha256: {sha}\n  version: {:#04x} -> {:#04x}, expected sum16 {sum:#06x}\n  WARNING: one-way — LDROM cannot read back APROM. Archive the current version's bin before proceeding.\n  Requires udev access for 0416:3f00 (see udev/72-msi-mpg272ux.rules).",
-            image_path.display(),
-            img.len(),
-            b0.aprom_ver,
-            v.version
-        ),
+    let dev_sum = ldrom_flash_and_return(&mut ld_hid, &img, recovery_mode)?;
+    drop(ld_hid); // close disconnected LDROM handle before waiting for APROM
+
+    let sp = ui::spinner("Waiting for 1462:3fa4 to reboot & verifying scaler bridge…");
+    let mut mon = hidraw::wait_and_open(
+        VID,
+        PID,
+        Some(IFACE),
+        REQUIRED_REPORT_IDS,
+        Duration::from_secs(15),
     )?;
-
-    let mut ld_hid = enter_ldrom(&mut hid)?;
-    let mut ld = Ldrom::new(&mut ld_hid);
-    ld.connect()?;
-    ld.sync()?;
-    let ld_pdid = ld.devid()?;
-    if ld_pdid != PDID_NUC1261SE4AE {
-        return Err(err(format!("LDROM PDID {ld_pdid:#010x} mismatch — refusing")).into());
-    }
-    let (config0, config1) = ld.config()?;
-    if (config0 & 0xC0) != 0x40 {
-        return Err(err(format!("CONFIG0 {config0:#010x}: CBS != 01 (LDROM boot) — cold-boot recovery not confirmed, refusing")).into());
-    }
-    if config0 & 1 != 0 {
-        return Err(err(format!("CONFIG0 {config0:#010x}: DFEN != 0 — unexpected data-flash layout, refusing")).into());
-    }
-    if img.len() > config1 as usize {
-        return Err(err(format!("image {} bytes exceeds CONFIG1 APROM limit {config1}", img.len())).into());
-    }
-    eprintln!("CONFIG0={config0:#010x} CONFIG1={config1:#010x}; streaming {} bytes...", img.len());
-    let dev_sum = ld.update_aprom(&img)?;
-    let mut mon = return_to_aprom(&mut ld)?;
-
     let b0a = parse_b0(&aprom_query(&mut mon, 0xB0)?);
     let pdid_a = parse_b2(&aprom_query(&mut mon, 0xB2)?);
     scaler_probe(&mut mon)?;
-    if b0a.aprom_ver != v.version || b0a.aprom_checksum != dev_sum as u32 || pdid_a != PDID_NUC1261SE4AE {
+    sp.finish_and_clear();
+    if b0a.aprom_ver != v.version
+        || b0a.aprom_checksum != dev_sum as u32
+        || pdid_a != PDID_NUC1261SE4AE
+    {
         return Err(err(format!(
             "post-update verification failed: ver={:#04x} checksum={:#010x} pdid={pdid_a:#010x}",
             b0a.aprom_ver, b0a.aprom_checksum
-        )).into());
+        ))
+        .into());
     }
-    println!(
-        "APROM update complete: version {:#04x}, checksum {:#010x}, PDID {pdid_a:#010x}, scaler bridge ACK OK",
-        b0a.aprom_ver, b0a.aprom_checksum
+    ui::card(
+        "NUC1261SE4AE · APROM Update Complete",
+        &[
+            ("APROM Version", ui::accent(fmt_ver(b0a.aprom_ver))),
+            ("Checksum", format!("{:#06x}  {}", b0a.aprom_checksum, ui::badge_ok("matched"))),
+            ("PDID", format!("{pdid_a:#010x}  {}", ui::badge_ok("NUC1261SE4AE"))),
+            ("Scaler Bridge", ui::badge_ok("0x6E control ACK OK")),
+        ],
     );
     Ok(())
 }
 
 // ---------------------------------------------------------------------------
-// Offline LDROM flow tests (echo mock computes checksums from host packets).
+// Offline LDROM flow + orchestrator tests.
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::cell::RefCell;
+    use std::collections::VecDeque;
     use std::rc::Rc;
 
     struct EchoState {
         writes: Vec<Vec<u8>>,
         resp_data: Vec<u8>,
+        /// Optional per-command scripted response payloads (overrides resp_data).
+        queue: VecDeque<io::Result<Vec<u8>>>,
         corrupt_checksum: bool,
         exchanges: usize,
     }
@@ -411,12 +644,24 @@ mod tests {
             Self(Rc::new(RefCell::new(EchoState {
                 writes: Vec::new(),
                 resp_data: resp_data.to_vec(),
+                queue: VecDeque::new(),
                 corrupt_checksum: false,
                 exchanges: 0,
             })))
         }
+        fn push_resp(&self, r: io::Result<Vec<u8>>) {
+            self.0.borrow_mut().queue.push_back(r);
+        }
         fn writes(&self) -> Vec<Vec<u8>> {
             self.0.borrow().writes.clone()
+        }
+        fn cmds(&self) -> Vec<u32> {
+            self.0
+                .borrow()
+                .writes
+                .iter()
+                .map(|w| le32(&w[1..5]))
+                .collect()
         }
         fn set_resp_data(&self, d: &[u8]) {
             self.0.borrow_mut().resp_data = d.to_vec();
@@ -439,6 +684,11 @@ mod tests {
             let w = s.writes.last().unwrap().clone();
             assert_eq!(w.len(), 65, "LDROM writes must be 65 bytes (0x00 report ID + 64)");
             assert_eq!(w[0], 0x00);
+            let payload = match s.queue.pop_front() {
+                Some(Ok(d)) => d,
+                Some(Err(e)) => return Err(e),
+                None => s.resp_data.clone(),
+            };
             let pkt: [u8; 64] = w[1..].try_into().unwrap();
             let mut r = [0u8; 64];
             let mut ck = packet_checksum(&pkt);
@@ -447,8 +697,8 @@ mod tests {
             }
             r[0..2].copy_from_slice(&ck.to_le_bytes());
             r[4..8].copy_from_slice(&(le32(&pkt[4..8]) + 1).to_le_bytes());
-            let n = s.resp_data.len().min(56);
-            r[8..8 + n].copy_from_slice(&s.resp_data[..n]);
+            let n = payload.len().min(56);
+            r[8..8 + n].copy_from_slice(&payload[..n]);
             s.exchanges += 1;
             buf[..64].copy_from_slice(&r);
             Ok(64)
@@ -472,6 +722,21 @@ mod tests {
         assert_eq!(le32(&w[1][1..5]), 0xA4);
         assert_eq!(le32(&w[1][9..13]), 3); // sync payload echoes packno
         assert_eq!(le32(&w[2][1..5]), 0xA6);
+    }
+
+    #[test]
+    fn ldrom_connect_retries_on_timeout() {
+        let m = LdromEcho::new(&[]);
+        m.push_resp(Err(io::Error::new(io::ErrorKind::TimedOut, "settling")));
+        m.push_resp(Err(io::Error::new(io::ErrorKind::TimedOut, "settling")));
+        m.push_resp(Ok(vec![]));
+        let mut io = m.clone();
+        let mut ld = Ldrom::new(&mut io);
+        ld.connect().unwrap();
+        let w = m.writes();
+        assert_eq!(w.len(), 3);
+        // packno stays 1 across retries
+        assert!(w.iter().all(|p| le32(&p[1..5]) == 0xAE && le32(&p[5..9]) == 1));
     }
 
     #[test]
@@ -547,5 +812,75 @@ mod tests {
         assert_eq!(w.len(), 1);
         assert_eq!(le32(&w[0][1..5]), 0xAB);
         assert_eq!(m.exchanges(), 0, "must not wait for a response");
+    }
+
+    fn cfg_bytes(c0: u32, c1: u32) -> Vec<u8> {
+        let mut b = Vec::with_capacity(8);
+        b.extend_from_slice(&c0.to_le_bytes());
+        b.extend_from_slice(&c1.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn ldrom_query_and_return_error_still_runs_aprom() {
+        let m = LdromEcho::new(&[]);
+        m.push_resp(Ok(vec![])); // connect
+        m.push_resp(Ok(vec![])); // sync
+        m.push_resp(Ok(vec![0x15])); // fwver
+        m.push_resp(Ok(0xDEADBEEFu32.to_le_bytes().to_vec())); // wrong PDID
+        let mut io = m.clone();
+        assert!(ldrom_query_and_return(&mut io).is_err());
+        assert_eq!(m.cmds().last(), Some(&0xAB), "must emit CMD_RUN_APROM on error so MCU is not stranded");
+    }
+
+    #[test]
+    fn ldrom_flash_and_return_happy_path() {
+        let img: Vec<u8> = (0..170u32).map(|i| (i % 256) as u8).collect();
+        let sum = aprom_sum16(&img);
+        let m = LdromEcho::new(&sum.to_le_bytes());
+        m.push_resp(Ok(vec![])); // connect
+        m.push_resp(Ok(vec![])); // sync
+        m.push_resp(Ok(PDID_NUC1261SE4AE.to_le_bytes().to_vec())); // devid
+        m.push_resp(Ok(cfg_bytes(0xFFFFFB7E, 0x0001F800))); // config
+        let mut io = m.clone();
+        assert_eq!(ldrom_flash_and_return(&mut io, &img, false).unwrap(), sum);
+        assert_eq!(m.cmds(), vec![0xAE, 0xA4, 0xB1, 0xA2, 0xA0, 0, 0, 0, 0xAB]);
+    }
+
+    #[test]
+    fn ldrom_flash_prewrite_failure_returns_to_aprom_only_in_normal_mode() {
+        let img = vec![0x42u8; 170];
+        // Normal mode: bad CBS -> must emit CMD_RUN_APROM and never CMD_UPDATE_APROM
+        let m = LdromEcho::new(&[]);
+        m.push_resp(Ok(vec![])); // connect
+        m.push_resp(Ok(vec![])); // sync
+        m.push_resp(Ok(PDID_NUC1261SE4AE.to_le_bytes().to_vec()));
+        m.push_resp(Ok(cfg_bytes(0xFFFFFFFE, 0x0001F800))); // CBS != 01
+        let mut io = m.clone();
+        assert!(ldrom_flash_and_return(&mut io, &img, false).is_err());
+        assert_eq!(m.cmds(), vec![0xAE, 0xA4, 0xB1, 0xA2, 0xAB]);
+
+        // Recovery mode: same failure leaves MCU in LDROM (no CMD_RUN_APROM)
+        let m2 = LdromEcho::new(&[]);
+        m2.push_resp(Ok(vec![]));
+        m2.push_resp(Ok(vec![]));
+        m2.push_resp(Ok(PDID_NUC1261SE4AE.to_le_bytes().to_vec()));
+        m2.push_resp(Ok(cfg_bytes(0xFFFFFFFE, 0x0001F800)));
+        let mut io2 = m2.clone();
+        assert!(ldrom_flash_and_return(&mut io2, &img, true).is_err());
+        assert_eq!(m2.cmds(), vec![0xAE, 0xA4, 0xB1, 0xA2]);
+    }
+
+    #[test]
+    fn ldrom_flash_midwrite_failure_stays_in_ldrom_for_recovery() {
+        let img = vec![0x42u8; 170];
+        let m = LdromEcho::new(&0xBEEFu16.to_le_bytes()); // wrong sum16
+        m.push_resp(Ok(vec![]));
+        m.push_resp(Ok(vec![]));
+        m.push_resp(Ok(PDID_NUC1261SE4AE.to_le_bytes().to_vec()));
+        m.push_resp(Ok(cfg_bytes(0xFFFFFB7E, 0x0001F800)));
+        let mut io = m.clone();
+        assert!(ldrom_flash_and_return(&mut io, &img, false).is_err());
+        assert!(!m.cmds().contains(&0xAB), "must NOT reboot into corrupted APROM on mid-write failure");
     }
 }

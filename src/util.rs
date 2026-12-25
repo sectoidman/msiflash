@@ -3,8 +3,8 @@
 
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{self, IsTerminal, Write};
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -54,6 +54,14 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Append a suffix (e.g. ".json", ".edid", ".partial") without replacing
+/// existing dot-separated segments in the filename.
+pub fn append_ext(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_os_string();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
 /// Write a file, refusing to overwrite anything that already exists
 /// (spec: never overwrite an existing dump).
 pub fn write_new(path: &Path, data: &[u8]) -> io::Result<()> {
@@ -74,27 +82,6 @@ pub fn find_all(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
         .enumerate()
         .filter_map(|(i, w)| (w == needle).then_some(i))
         .collect()
-}
-
-/// Explicit operator confirmation for gated operations. `--yes` is the
-/// non-interactive form of the same explicit confirmation; without a
-/// terminal and without `--yes`, refuse.
-pub fn confirm(yes: bool, what: &str) -> Result<()> {
-    eprintln!("{what}");
-    if yes {
-        return Ok(());
-    }
-    if !io::stdin().is_terminal() {
-        return Err(err("refusing gated operation: no terminal for confirmation (use --yes to confirm explicitly)").into());
-    }
-    eprint!("type FLASH to confirm: ");
-    io::stderr().flush()?;
-    let mut line = String::new();
-    io::stdin().read_line(&mut line)?;
-    if line.trim() != "FLASH" {
-        return Err(err("confirmation declined").into());
-    }
-    Ok(())
 }
 
 /// Machine-readable validation metadata written next to every dump.

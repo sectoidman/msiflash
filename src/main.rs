@@ -2,7 +2,7 @@
 //! explicit operator confirmation plus the subsystem's spec preconditions.
 
 use clap::{Parser, Subcommand};
-use msiflash::{hub, mcu, scaler_ops, util::Result};
+use msiflash::{hub, mcu, scaler_ops, ui, util::Result};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -43,7 +43,7 @@ enum ScalerCmd {
         /// Output dump path (must not exist; .json sidecar and .edid are written alongside)
         out: PathBuf,
     },
-    /// Dual-slot inspection: live CA query, bank-0 table, slot flags
+    /// Dual-slot inspection: live CA query, bank-0 table, slot flags (enters ISP; may briefly reset display)
     Inspect,
     /// Gated A/B update of the inactive slot (requires a validated backup)
     Flash {
@@ -80,7 +80,7 @@ enum McuCmd {
         #[arg(long)]
         yes: bool,
     },
-    /// Gated APROM-only update (LDROM/CONFIG never touched; one-way)
+    /// Gated APROM-only update (LDROM/CONFIG never touched; auto-recovers 0416:3f00; one-way)
     Flash {
         /// APROM image (<= 129024 bytes, model index 0xAF, 1462:3FA4 descriptor)
         image: PathBuf,
@@ -114,7 +114,7 @@ fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("error: {e}");
+            ui::error(&e.to_string());
             ExitCode::FAILURE
         }
     }

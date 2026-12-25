@@ -7,4 +7,5 @@ pub mod hub;
 pub mod mcu;
 pub mod scaler;
 pub mod scaler_ops;
+pub mod ui;
 pub mod util;

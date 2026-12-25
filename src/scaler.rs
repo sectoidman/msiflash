@@ -17,8 +17,9 @@ use std::time::Duration;
 
 pub const VID: u16 = 0x1462;
 pub const PID: u16 = 0x3FA4;
-/// HID interface whose report descriptor begins with these bytes (IF0 ISP).
-pub const DESC_PREFIX: &[u8] = &[0x06, 0xE0, 0xFF, 0x09, 0x01, 0xA1, 0x01, 0x85, 0x05];
+/// USB Interface 0 carries Report IDs 0x01 (MCU) and 0x05 (scaler ISP tunnel).
+pub const IFACE: u8 = 0;
+pub const REQUIRED_REPORT_IDS: &[u8] = &[0x01, 0x05];
 
 pub const FLASH_SIZE: u32 = 0x800000;
 pub const BANK_SIZE: u32 = 0x10000;
@@ -324,6 +325,7 @@ fn mcu_write_allowed(reg: u8, val: u8, write_phase: bool) -> bool {
             let write_ops = [0x05, 0x35, 0x15, 0x01, 0x31, 0x11, 0xD8, 0x20];
             read_ops.contains(&val) || (write_phase && write_ops.contains(&val))
         }
+        0x62 => write_phase && val == 0x06, // WREN opcode (§11.1 step 4)
         0x64..=0x66 => true, // address / data bytes
         0x6A => val == 0x03,        // sequential read opcode
         0x6C => val & 0xC0 == 0,    // masked read-engine control
@@ -349,7 +351,7 @@ fn mcu_rmw_allowed(reg: u8, mask: u8, val: u8, write_phase: bool) -> bool {
 fn mcu_read_allowed(reg: u8) -> bool {
     matches!(
         reg,
-        0x6F | 0x60 | 0x67 | 0x68 | 0x69 | 0x6C | 0x70 | 0x75 | 0x77 | 0xEE
+        0x6F | 0x60 | 0x62 | 0x67 | 0x68 | 0x69 | 0x6C | 0x70 | 0x75 | 0x77 | 0xEE
     )
 }
 
@@ -874,11 +876,21 @@ impl<'a> Tunnel<'a> {
     }
 
     pub fn wp_restore(&mut self, _auth: &WriteAuth, saved: (u8, u8)) -> io::Result<()> {
-        self.rmw_scaler(0x109B, 0xF0, saved.0 & 0x0F)?;
-        self.rmw_scaler(0x223B, 0xFE, saved.1 & 0x01)
+        // Reverse of release order (spec §11.1 step 8): drive #WP low before
+        // restoring the pin mux. Attempt both so a single failure leaves the
+        // other register restored.
+        let r1 = self.rmw_scaler(0x223B, 0xFE, saved.1 & 0x01);
+        let r2 = self.rmw_scaler(0x109B, 0xF0, saved.0 & 0x0F);
+        r1.and(r2)
     }
 
     pub fn sr_unprotect(&mut self, auth: &WriteAuth, sr3_saved: u8) -> io::Result<()> {
+        // Ensure WREN opcode register 0x62 == 0x06 before any WRSR/erase/program.
+        self.write_mcu(0x62, 0x06)?;
+        let wren = self.read_mcu(0x62, 1)?[0];
+        if wren != 0x06 {
+            return Err(err(format!("WREN opcode reg 0x62 read-back {wren:#04x} != 0x06")));
+        }
         self.wrsr(auth, 0x01, 0x00)?;
         self.wrsr(auth, 0x31, 0x00)?;
         self.wrsr(auth, 0x11, sr3_saved)?;
@@ -891,13 +903,24 @@ impl<'a> Tunnel<'a> {
     }
 
     pub fn sr_reprotect(&mut self, auth: &WriteAuth, sr: (u8, u8, u8)) -> io::Result<()> {
-        self.wrsr(auth, 0x01, sr.0)?;
+        // Always re-protect SR1 explicitly to 0xFC (SRP0 + BP bits) so an
+        // unprotected state from an interrupted prior session is never restored.
+        const PROTECTED_SR1: u8 = 0xFC;
+        self.wrsr(auth, 0x01, PROTECTED_SR1)?;
         self.wrsr(auth, 0x31, sr.1)?;
         self.wrsr(auth, 0x11, sr.2)?;
         let sr1 = self.read_sr(auth, 0x05)?;
+        let sr2 = self.read_sr(auth, 0x35)?;
+        let sr3 = self.read_sr(auth, 0x15)?;
         // WEL/WIP (bits 1..0) are volatile; compare the protected bits.
-        if (sr1 & 0xFC) != (sr.0 & 0xFC) {
-            return Err(err(format!("SR1 re-protect read-back {sr1:#04x} != saved {:#04x}", sr.0)));
+        if (sr1 & 0xFC) != PROTECTED_SR1 {
+            return Err(err(format!("SR1 re-protect read-back {sr1:#04x} != {PROTECTED_SR1:#04x}")));
+        }
+        if sr2 != sr.1 {
+            return Err(err(format!("SR2 re-protect read-back {sr2:#04x} != saved {:#04x}", sr.1)));
+        }
+        if sr3 != sr.2 {
+            return Err(err(format!("SR3 re-protect read-back {sr3:#04x} != saved {:#04x}", sr.2)));
         }
         Ok(())
     }
@@ -949,8 +972,9 @@ impl<'a> Tunnel<'a> {
         self.write_mcu(0x6D, 0x02)
     }
 
-    /// Page program (§11.3): data-before-address order, bounded bit polls,
-    /// independent byte-for-byte read-back before returning.
+    /// Page program (§11.3): data-before-address order and bounded bit polls.
+    /// Callers verify written data via full-bank (or commit-flag) byte-for-byte
+    /// read-back plus hardware range CRC rather than per-page read setups.
     pub fn program_page(
         &mut self,
         _auth: &WriteAuth,
@@ -979,16 +1003,17 @@ impl<'a> Tunnel<'a> {
         self.write_mcu(0x66, addr as u8)?;
         self.rmw_mcu(0x6F, 0xFF, 0x20)?;
         self.poll_mcu(0x6F, 0x20, false)?;
-        let rb = self.read_range(addr, data.len())?;
-        if rb != data {
-            return Err(err(format!("page read-back mismatch at {addr:#x}")));
-        }
         Ok(())
     }
 
-    /// Commit the inactive slot: 5-byte flag, read-back + range CRC 0x14.
+    /// Commit the inactive slot: 5-byte flag, immediate byte-for-byte read-back
+    /// and hardware range CRC 0x14.
     pub fn commit_flag(&mut self, auth: &WriteAuth, flag_addr: u32) -> io::Result<()> {
         self.program_page(auth, flag_addr, &COMMIT_FLAG, (flag_addr, flag_addr + 5))?;
+        let rb = self.read_range(flag_addr, COMMIT_FLAG.len())?;
+        if rb != COMMIT_FLAG {
+            return Err(err(format!("commit flag read-back mismatch at {flag_addr:#x}")));
+        }
         let crc = self.range_crc(auth, flag_addr, flag_addr + 4)?;
         if crc != 0x14 {
             return Err(err(format!("commit flag range CRC {crc:#04x} != 0x14")));
@@ -1025,7 +1050,7 @@ impl<'a> Tunnel<'a> {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::cell::RefCell;
     use std::collections::VecDeque;
@@ -1041,10 +1066,10 @@ mod tests {
     /// Queue-scripted mock with shared state: the tunnel holds a clone while
     /// the test inspects the write log and scripts further responses.
     #[derive(Clone)]
-    struct MockHid(Rc<RefCell<MockState>>);
+    pub(crate) struct MockHid(Rc<RefCell<MockState>>);
 
     impl MockHid {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self(Rc::new(RefCell::new(MockState {
                 writes: Vec::new(),
                 responses: VecDeque::new(),
@@ -1052,24 +1077,24 @@ mod tests {
                 write_err_after: 0,
             })))
         }
-        fn push(&self, b: &[u8]) {
+        pub(crate) fn push(&self, b: &[u8]) {
             self.0.borrow_mut().responses.push_back(Ok(b.to_vec()));
         }
-        fn ack(&self, slave: u8) {
+        pub(crate) fn ack(&self, slave: u8) {
             let mut r = [0u8; 64];
             r[0] = 0x05;
             r[3] = slave;
             r[6] = 1;
             self.push(&r);
         }
-        fn nack(&self, slave: u8) {
+        pub(crate) fn nack(&self, slave: u8) {
             let mut r = [0u8; 64];
             r[0] = 0x05;
             r[3] = slave;
             r[6] = 0;
             self.push(&r);
         }
-        fn read_resp(&self, slave: u8, data: &[u8]) {
+        pub(crate) fn read_resp(&self, slave: u8, data: &[u8]) {
             let cnt = data.len().div_ceil(56);
             for i in 0..cnt {
                 let mut r = [0u8; 64];
@@ -1088,19 +1113,19 @@ mod tests {
             }
         }
         /// ACK for a write_mcu(reg, val).
-        fn mwrite(&self) {
+        pub(crate) fn mwrite(&self) {
             self.ack(0x94);
         }
         /// ACK + read response for read_mcu(reg, n).
-        fn mread(&self, data: &[u8]) {
+        pub(crate) fn mread(&self, data: &[u8]) {
             self.ack(0x94);
             self.read_resp(0x95, data);
         }
-        fn idle(&self) {
+        pub(crate) fn idle(&self) {
             self.mread(&[0x00]);
         }
         /// Script one 4 KiB-block read setup (64/65/66/6A, 6C RMW, prime).
-        fn setup(&self) {
+        pub(crate) fn setup(&self) {
             for _ in 0..4 {
                 self.mwrite();
             }
@@ -1108,7 +1133,7 @@ mod tests {
             self.mwrite(); // 6C write
             self.mread(&[0x00]); // prime
         }
-        fn script_read_range(&self, data: &[u8]) {
+        pub(crate) fn script_read_range(&self, data: &[u8]) {
             let mut off = 0;
             while off < data.len() {
                 let n = (data.len() - off).min(4096);
@@ -1122,13 +1147,59 @@ mod tests {
                 off += n;
             }
         }
-        fn writes(&self) -> Vec<Vec<u8>> {
+        /// Script one `program_page` (no read-back).
+        pub(crate) fn script_program_page(&self) {
+            self.mread(&[0x91]); // bit7 ISP on, bit4 write buffer ready
+            self.mwrite(); // 0x71
+            self.ack(0x94); // long-write final ACK
+            self.mread(&[0x81]); // bit7 ISP on, bit5 clear
+            for _ in 0..3 { self.mwrite(); } // address 64/65/66
+            self.mread(&[0x81]); // RMW read of 6F (bit7 stays set)
+            self.mwrite(); // trigger write (0xA1)
+            self.mread(&[0x81]); // bit5 clear
+        }
+        /// Script one `range_crc` returning `crc`.
+        pub(crate) fn script_range_crc(&self, crc: u8) {
+            for _ in 0..6 { self.mwrite(); } // start/end 64/65/66/72/73/74
+            self.mread(&[0x81]); // RMW read 6F (bit7 stays set)
+            self.mwrite(); // RMW write 6F (0x85)
+            self.mread(&[0x81]); // poll 6F bit2 clear
+            self.mread(&[crc]); // read 75
+        }
+        /// Script one `read_sr` returning `val`.
+        pub(crate) fn script_read_sr(&self, val: u8) {
+            for _ in 0..3 { self.mwrite(); }
+            self.idle();
+            self.mread(&[val]);
+        }
+        /// Script one `wrsr`.
+        pub(crate) fn script_wrsr(&self) {
+            for _ in 0..4 { self.mwrite(); }
+            self.idle();
+        }
+        /// Script one `read_scaler` (when `select_page` is true, includes F4 9F / F5 page).
+        pub(crate) fn script_read_scaler(&self, select_page: bool, val: u8) {
+            if select_page {
+                self.ack(0x94);
+                self.ack(0x94);
+            }
+            self.ack(0x94);
+            self.ack(0x94);
+            self.read_resp(0x95, &[val]);
+        }
+        /// Script one `rmw_scaler` (read + write on same page; select_page only on the read).
+        pub(crate) fn script_rmw_scaler(&self, select_page: bool, old: u8) {
+            self.script_read_scaler(select_page, old);
+            self.ack(0x94);
+            self.ack(0x94);
+        }
+        pub(crate) fn writes(&self) -> Vec<Vec<u8>> {
             self.0.borrow().writes.clone()
         }
-        fn write_count(&self) -> usize {
+        pub(crate) fn write_count(&self) -> usize {
             self.0.borrow().writes.len()
         }
-        fn set_write_err_after(&self, k: io::ErrorKind, n: usize) {
+        pub(crate) fn set_write_err_after(&self, k: io::ErrorKind, n: usize) {
             let mut s = self.0.borrow_mut();
             s.write_err = Some(k);
             s.write_err_after = n;
@@ -1176,6 +1247,7 @@ mod tests {
         assert!(t.write_mcu(0x61, 0x01).is_err());
         assert!(t.write_mcu(0x61, 0x31).is_err());
         assert!(t.write_mcu(0x61, 0x11).is_err());
+        assert!(t.write_mcu(0x62, 0x06).is_err());
         assert!(t.write_mcu(0x6D, 0x02).is_err());
         assert!(t.write_mcu(0x71, 0x04).is_err());
         assert!(t.write_mcu(0x72, 0x00).is_err());
@@ -1375,7 +1447,7 @@ mod tests {
                         (0x6D, 0x02), (0xEE, 0x02),
                     ];
                     assert!(!forbidden.contains(&p), "forbidden op {p:02x?}");
-                    assert!(!matches!(p.0, 0x71 | 0x72 | 0x73 | 0x74 | 0xEE));
+                    assert!(!matches!(p.0, 0x62 | 0x71 | 0x72 | 0x73 | 0x74 | 0xEE));
                     if p.0 == 0x6F {
                         assert!(p.1 == 0x81 || p.1 & 0x24 == 0, "no CRC/program trigger in backup");
                     }
@@ -1404,23 +1476,11 @@ mod tests {
         assert_eq!(w[4][8..10], [0x61, 0xD8]);
     }
 
-    fn script_program_page(m: &MockHid, readback: &[u8]) {
-        m.mread(&[0x10]); // bit4 ready
-        m.mwrite(); // 0x71
-        m.ack(0x94); // long-write final ACK
-        m.mread(&[0x00]); // bit5 clear
-        for _ in 0..3 { m.mwrite(); } // address 64/65/66
-        m.mread(&[0x00]); // RMW read of 6F
-        m.mwrite(); // trigger write
-        m.mread(&[0x00]); // bit5 clear
-        m.script_read_range(readback);
-    }
-
     #[test]
-    fn gated_program_page_data_before_address_and_readback() {
+    fn gated_program_page_data_before_address() {
         let m = MockHid::new();
         let flag = COMMIT_FLAG;
-        script_program_page(&m, &flag);
+        m.script_program_page();
         let mut io = m.clone();
         let mut t = Tunnel::new(&mut io);
         t.set_write_phase();
@@ -1433,38 +1493,87 @@ mod tests {
         let lw = w.iter().find(|x| x[4] == 6 && x[8] == 0x70).unwrap();
         assert_eq!(lw[..8], [0x05, 0x01, 0x00, 0x94, 0x06, 0x00, 0x00, 0x00]);
         assert_eq!(lw[9..14], flag);
+        // no per-page read-back (0x6A=0x03 read setup must not appear)
+        assert!(!w.iter().any(|x| x[8] == 0x6A && x[9] == 0x03));
         let before = m.write_count();
         assert!(t.program_page(&auth, 0x20000, &flag, (0x3A0000, 0x720000)).is_err());
         assert_eq!(m.write_count(), before);
     }
 
     #[test]
-    fn gated_program_page_readback_mismatch_is_fatal() {
+    fn commit_flag_readback_mismatch_is_fatal() {
         let m = MockHid::new();
-        script_program_page(&m, &[0x00; 5]); // wrong read-back
+        m.script_program_page();
+        m.script_read_range(&[0x00; 5]); // wrong read-back
         let mut io = m.clone();
         let mut t = Tunnel::new(&mut io);
         t.set_write_phase();
         let auth = WriteAuth::new();
-        assert!(t.program_page(&auth, 0x3A0000, &COMMIT_FLAG, (0x3A0000, 0x720000)).is_err());
+        assert!(t.commit_flag(&auth, 0x01F304).is_err());
     }
 
     #[test]
-    fn commit_flag_crc_checked() {
+    fn commit_flag_readback_and_crc_checked() {
         let m = MockHid::new();
         let addr = 0x01F304u32;
-        script_program_page(&m, &COMMIT_FLAG);
-        // range_crc: 6 address writes + RMW(6F) + poll + read 75
-        for _ in 0..6 { m.mwrite(); }
-        m.mread(&[0x00]);
-        m.mwrite();
-        m.mread(&[0x00]);
-        m.mread(&[0x14]);
+        m.script_program_page();
+        m.script_read_range(&COMMIT_FLAG);
+        m.script_range_crc(0x14);
         let mut io = m.clone();
         let mut t = Tunnel::new(&mut io);
         t.set_write_phase();
         let auth = WriteAuth::new();
         t.commit_flag(&auth, addr).unwrap();
+    }
+
+    #[test]
+    fn sr_unprotect_sets_wren_and_reprotect_checks_all_three() {
+        let m = MockHid::new();
+        // sr_unprotect: 0x62=0x06 + read 0x62 + 3 wrsr + 2 read_sr
+        m.mwrite();
+        m.mread(&[0x06]);
+        for _ in 0..3 { m.script_wrsr(); }
+        m.script_read_sr(0x00);
+        m.script_read_sr(0x00);
+        // sr_reprotect (even if saved SR1 was 0x00, must write 0xFC and verify SR1/SR2/SR3)
+        for _ in 0..3 { m.script_wrsr(); }
+        m.script_read_sr(0xFC);
+        m.script_read_sr(0x00);
+        m.script_read_sr(0x20);
+        let mut io = m.clone();
+        let mut t = Tunnel::new(&mut io);
+        t.set_write_phase();
+        let auth = WriteAuth::new();
+        t.sr_unprotect(&auth, 0x20).unwrap();
+        t.sr_reprotect(&auth, (0x00, 0x00, 0x20)).unwrap();
+        let w = m.writes();
+        // 0x62 = 0x06 emitted first, before WRSR 0x01
+        let pos62 = w.iter().position(|x| x[8] == 0x62 && x[9] == 0x06).unwrap();
+        let pos01 = w.iter().position(|x| x[8] == 0x61 && x[9] == 0x01).unwrap();
+        assert!(pos62 < pos01);
+        // SR1 reprotect explicitly writes 0xFC (not 0x00)
+        assert!(w.iter().any(|x| x[8] == 0x64 && x[9] == 0xFC));
+    }
+
+    #[test]
+    fn wp_restore_drives_223b_before_109b() {
+        let m = MockHid::new();
+        m.script_rmw_scaler(true, 0x01); // 0x223B (page 0x22)
+        m.script_rmw_scaler(true, 0x01); // 0x109B (page 0x10)
+        let mut io = m.clone();
+        let mut t = Tunnel::new(&mut io);
+        t.set_write_phase();
+        let auth = WriteAuth::new();
+        t.wp_restore(&auth, (0x00, 0x00)).unwrap();
+        let pages: Vec<u8> = m
+            .writes()
+            .into_iter()
+            .filter(|w| w[8] == 0xF5 && w[4] == 2)
+            .map(|w| w[9])
+            .collect();
+        // First page select is 0x22, then 0x223B write; then page 0x10, then 0x109B write
+        assert_eq!(pages[0], 0x22);
+        assert_eq!(pages[2], 0x10);
     }
 
     #[test]
