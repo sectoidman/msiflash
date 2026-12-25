@@ -71,7 +71,7 @@ msiflash mcu flash MPG272URX_UART_ALED_M22_V6_1.bin
                                       # also auto-recovers if already in LDROM (0416:3f00)
 ```
 
-Backups refuse to overwrite existing files. Every dump gets a SHA-256 and a
+Backups refuse to overwrite existing files. Every dump gets a
 machine-readable JSON sidecar (`<dump>.json`) recording each validation check;
 a dump is only labelled a validated rollback image when every spec check
 passes. All `1462:3FA4` operations take an advisory `flock`

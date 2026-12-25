@@ -6,7 +6,6 @@ Export **only** these seven files into a fresh, separate repository or archive
 for the implementation team:
 
 - `docs/HANDOFF.md` (this file)
-- `docs/REVIEW-FEEDBACK.md` (clean-room review feedback on `msiflash` v0.1.0 + errata notes)
 - `docs/test-vectors.json` (offline parser & checksum test vectors)
 - `docs/scaler/protocol.md` (RTD2739 scaler ISP & dual-slot flash spec)
 - `docs/usb-c-hub/protocol.md` (VIA Labs VL817 + VL103R Share-SPI spec)
