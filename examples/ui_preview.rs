@@ -30,11 +30,11 @@ fn demo_scaler(interactive: bool, fast: bool) {
     ui::card(
         "Multiple Supported Monitors Detected",
         &[
-            ("[1]", "MSI MPG 272URX QD-OLED  ·  FW.021  ·  /dev/hidraw3 (usb 1-2.1.4)".into()),
+            ("[1]", "MSI MPG 272URX QD-OLED  ·  S/N AA0A000000000  ·  FW.021  ·  /dev/hidraw3 (usb 1-2.1.4)".into()),
             (
                 "[2]",
                 format!(
-                    "MSI MPG 322URX QD-OLED  {}  ·  FW.024  ·  /dev/hidraw7 (usb 1-3.1.4)",
+                    "MSI MPG 322URX QD-OLED  {}  ·  S/N BB0B000000000  ·  FW.024  ·  /dev/hidraw7 (usb 1-3.1.4)",
                     ui::badge_warn("EXPERIMENTAL")
                 ),
             ),

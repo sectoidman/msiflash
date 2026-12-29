@@ -480,6 +480,21 @@ pub fn decode_rid01_fw_version(reply: &[u8]) -> io::Result<String> {
     Ok(s.to_string())
 }
 
+pub fn decode_rid01_serial(reply: &[u8]) -> io::Result<Option<String>> {
+    let b = decode_rid01_cr_reply(reply, b"5b00130")?;
+    let s = std::str::from_utf8(&b)
+        .map_err(|_| err("non-UTF8 monitor serial"))?
+        .trim();
+    if s.is_empty() || !s.bytes().all(|c| c.is_ascii_graphic()) {
+        return Ok(None);
+    }
+    Ok(Some(s.to_string()))
+}
+
+pub fn query_monitor_serial(io: &mut dyn HidIo) -> io::Result<Option<String>> {
+    decode_rid01_serial(&rid01_exchange(io, b"5800130")?)
+}
+
 pub fn decode_rid01_model_index(reply: &[u8]) -> io::Result<u8> {
     let b = decode_rid01_cr_reply(reply, b"5b00140")?;
     if b.len() != 3 || &b[..2] != b"00" {

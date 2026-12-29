@@ -278,10 +278,11 @@ Live-confirmed read-only queries on `FW.021` (EDID unchanged, zero blanking):
 
 | OUT command (`+ 0x0D`) | Live IN reply prefix | Meaning |
 |---|---|---|
-| `58001<0` | `5b001<0021\r` | Running scaler FW version (`"021"` -> `FW.021`) |
-| `5800140` | `5b0014000\xaf\r` | Monitor model index byte (`0xAF` = MPG 272UX / 272URX OLED) |
-| `5800150` | `5b00150V21\r` | Controller / board revision string (`"V21"`) |
-| `58001?0` | `5b001?0\x12SDC QMC265AA01-D01` | 1-byte length prefix (`0x12` = 18) + panel model string (zero-padded, no `\r`) |
+| `58001<0` | `5b001<0021\r` | Running scaler FW version (`"021"` -> `FW.021`), CR-terminated |
+| `5800130` | `5b00130<ASCII>\r` | Per-unit monitor serial number (variable-length printable ASCII up to `0x0D`; **no** length prefix, CR `0x0D`-terminated, zero-padded to 64 B; may be blank/default on RMA boards) |
+| `5800140` | `5b0014000\xaf\r` | Monitor model index byte (`0xAF` = MPG 272UX / 272URX OLED), CR-terminated |
+| `5800150` | `5b00150V21\r` | Controller / board revision string (`"V21"`), CR-terminated |
+| `58001?0` | `5b001?0\x12SDC QMC265AA01-D01` | 1-byte length prefix (`0x12` = 18) + panel model string (zero-padded, **no** `\r`) |
 
 Notes on `0x6A`/`0x6B` debug-mode alternatives:
 - `CA 09` (read 11 bytes on `0x6B`) returns only internal boot-table metadata

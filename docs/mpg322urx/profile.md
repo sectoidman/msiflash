@@ -61,22 +61,26 @@ report descriptor**, identical `0xB0` layout byte `0x22` = 34, and identical
 | Verified APROM package (`V6.0`) | 63,928 B (`0xF9B8`), `sum16 = 0x4B08`, `model_index = 0xAE`, version `0x60`, serial `A02025091502` | Confirmed offline |
 | Live `0xB0`/`0xB2` PDID & `0416:3F00` `CONFIG0`/`CONFIG1` | Candidate: `PDID = 0x01205206`, `CONFIG0 = 0xFFFFFB7E`, `CONFIG1 = 0x0001F800` | **PENDING LIVE PROBE** |
 
-## 5. Required live verification checklist before promoting to write-enabled
+## 5. Pending live hardware observations (`mpg322urx`)
 
-1. **Read-only probe (`msiflash probe` — zero flash writes):**
-   - Confirm USB topology (`2109:0817`/`2817`/`8817` + `1462:3FA4` IF0), DRM
-     EDID `0x6936`/`0x4DD2`, and Report ID `0x01` `58001<0`, `5800140 == 0xAE`,
-     `5800150`, `58001?0 == "SDC QMC315AA01-D01"`.
-   - Confirm live `CA 01`/`CA 02`/`CA 04`, scaler ID (`D4/12`), SPI JEDEC ID,
-     8 MiB size (no 4 MiB wrap), live `SR1/SR2/SR3`, live `0x109B`/`0x223B`,
-     exact Bank-0 A/B table offset and slot records, both `+0x00F800` headers,
-     and non-`0xFF` out-of-slot bank map (via 128-bank hardware CRC).
-   - Confirm `hub info` (`0xF88E/0xF88F == 0x38/0x35`, `GD25Q20C`, live PD board
-     tag `idh3552_A0______idc0097_ids0021_`, valid Copy B fallback).
-   - Confirm `mcu info` + read-only `mcu ldrom-info` (`PDID == 0x01205206`,
-     `CONFIG0 == 0xFFFFFB7E`, `CONFIG1 == 0x0001F800`, clean `0xAB` return).
-2. **Gated Stage-A scaler write test (required before enabling `scaler flash`):**
-   - After a verified full 8 MiB backup, execute a single-bank write + read-back
-     verify + 64 KiB `0xD8` erase + SR/`#WP` restore + non-resetting `0x6F` exit
-     on one blank inactive-slot bank to confirm `#WP` release (`0x109B`/`0x223B`)
-     and WRSR on live `mpg322urx` silicon.
+The following board-level facts cannot be deduced from MSI's public firmware
+packages alone and have not yet been observed on a physical `mpg322urx` unit:
+
+1. **Read-only observations:**
+   - USB hub topology (`2109:0817`/`2817`/`8817` + `1462:3FA4` IF0), DRM EDID
+     `0x6936`/`0x4DD2`, and live Report ID `0x01` replies (`58001<0`,
+     `5800140 == 0xAE`, `5800150`, `58001?0 == "SDC QMC315AA01-D01"`).
+   - Live `CA 01`/`CA 02`/`CA 04` replies, scaler ID (`0x0000`/`0x000F`), SPI
+     flash JEDEC ID and total capacity (8 MiB, no 4 MiB wrap), factory
+     `SR1/SR2/SR3`, live `0x109B`/`0x223B`, exact Bank-0 A/B partition table
+     offset and 20-byte slot records, Bank-1 flags, both `+0x00F800` headers,
+     and which out-of-slot banks are non-`0xFF`.
+   - VL817 chip ID (`0xF88E`/`0xF88F == 0x38`/`0x35`), Share-SPI flash JEDEC
+     ID, live VL103R PD board tag (`idh3552_A0______idc0097_ids0021_`), and
+     Copy A/B versions/CRCs.
+   - Live NUC1261 `0xB0`/`0xB2` (`PDID == 0x01205206`) and `0416:3F00` LDROM
+     `CMD_READ_CONFIG` (`CONFIG0 == 0xFFFFFB7E`, `CONFIG1 == 0x0001F800`) with
+     clean `CMD_RUN_APROM (0xAB)` return.
+2. **Live write-path confirmation (scaler):**
+   - Live `#WP` release (`0x109B`/`0x223B`) and WRSR unprotect/re-protect on
+     physical `mpg322urx` SPI flash silicon.

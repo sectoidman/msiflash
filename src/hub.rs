@@ -7,7 +7,7 @@
 //! primary slot (0x20000..0x27FFF) is ever writable.
 
 use crate::hidraw;
-use crate::models::{self, DetectedMonitor, ModelId, ModelProfile};
+use crate::models::{self, DetectedMonitor, ModelProfile};
 use crate::ui;
 use crate::util::{self, be16, err, le16, Result, Sidecar};
 use crc::{Algorithm, Crc, CRC_16_USB};
@@ -680,7 +680,7 @@ fn backup_with_hub<T: HubIo>(
     }
 }
 
-pub fn backup(out: Option<&Path>, model_opt: Option<ModelId>) -> Result<()> {
+pub fn backup(out: Option<&Path>, serial_opt: Option<&str>) -> Result<()> {
     let out = out.map(Path::to_path_buf).unwrap_or_else(default_backup_path);
     let sidecar_path = util::append_ext(&out, ".json");
     for p in [&out, &sidecar_path] {
@@ -689,7 +689,7 @@ pub fn backup(out: Option<&Path>, model_opt: Option<ModelId>) -> Result<()> {
         }
     }
     let _lock = hidraw::session_lock()?;
-    let mon = models::select_monitor(model_opt)?;
+    let mon = models::select_monitor(serial_opt)?;
     let sp = ui::spinner("Verifying VL817 USB topology…");
     let (hub, port) = Hub::open_for(&mon)?;
     sp.finish();
@@ -697,9 +697,9 @@ pub fn backup(out: Option<&Path>, model_opt: Option<ModelId>) -> Result<()> {
     Ok(())
 }
 
-pub fn info(model_opt: Option<ModelId>) -> Result<()> {
+pub fn info(serial_opt: Option<&str>) -> Result<()> {
     let _lock = hidraw::session_lock()?;
-    let mon = models::select_monitor(model_opt)?;
+    let mon = models::select_monitor(serial_opt)?;
     let sp = ui::spinner("Reading VL817 registers, headers & VL103R PD slots…");
     let (hub, port) = Hub::open_for(&mon)?;
     let id_e = hub.reg_read(0xF88E)?;
@@ -764,22 +764,13 @@ pub fn info(model_opt: Option<ModelId>) -> Result<()> {
     Ok(())
 }
 
-pub fn check_image(path: &Path, model_opt: Option<ModelId>) -> Result<()> {
+pub fn check_image(path: &Path) -> Result<()> {
     let raw = fs::read(path)?;
-    let (board_tag, model_row) = match model_opt {
-        Some(id) => {
-            let p = models::profile(id);
-            (p.hub_board_tag, models::format_model_label(p))
-        }
-        None => (
-            BOARD_TAG,
-            format!(
-                "MSI MPG 272URX QD-OLED  /  MSI MPG 322URX QD-OLED {}",
-                ui::badge_warn("EXPERIMENTAL")
-            ),
-        ),
-    };
-    let (payload, p, src) = load_pd_payload_for(&raw, board_tag)?;
+    let (payload, p, src) = load_pd_payload_for(&raw, BOARD_TAG)?;
+    let model_row = format!(
+        "MSI MPG 272URX QD-OLED  /  MSI MPG 322URX QD-OLED {}",
+        ui::badge_warn("EXPERIMENTAL")
+    );
     ui::card(
         "VL103R · PD Image Validation",
         &[
@@ -925,15 +916,12 @@ fn verify_existing_backup(backup_path: &Path, profile: &ModelProfile) -> Result<
 pub fn flash_pd(
     image_path: &Path,
     backup_opt: Option<&Path>,
-    model_opt: Option<ModelId>,
+    serial_opt: Option<&str>,
     yes: bool,
 ) -> Result<()> {
     // Offline gate 1: validate 32 KiB PD payload before touching USB.
     let raw = fs::read(image_path)?;
-    let pre_tag = model_opt
-        .map(|id| models::profile(id).hub_board_tag)
-        .unwrap_or(BOARD_TAG);
-    let (payload, meta, src) = load_pd_payload_for(&raw, pre_tag)?;
+    let (payload, meta, src) = load_pd_payload_for(&raw, BOARD_TAG)?;
     let payload_sha = util::sha256_hex(&payload);
 
     // Offline gate 2: check --backup overwrite refusal before locking/probing USB.
@@ -948,7 +936,7 @@ pub fn flash_pd(
     }
 
     let _lock = hidraw::session_lock()?;
-    let mon = models::select_monitor(model_opt)?;
+    let mon = models::select_monitor(serial_opt)?;
     // Re-check payload tag against the detected monitor's profile.
     validate_pd_image_for(&payload, mon.profile.hub_board_tag)?;
 

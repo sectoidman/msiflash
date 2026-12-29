@@ -1,7 +1,7 @@
 //! Scaler backup, dual-slot inspection, and gated A/B flash orchestration.
 
 use crate::hidraw::{self, HidIo, Hidraw};
-use crate::models::{self, ModelId, ModelProfile};
+use crate::models::{self, ModelProfile};
 use crate::scaler::*;
 use crate::ui;
 use crate::util::{self, err, Result, Sidecar};
@@ -22,9 +22,30 @@ pub fn live_edid(profile: &ModelProfile) -> io::Result<Vec<u8>> {
     models::live_edid_for(profile)
 }
 
-/// Poll briefly for the baseline EDID after an `0xEE` reset.
-fn wait_live_edid(profile: &ModelProfile, expected: &[u8], timeout: Duration) -> Option<Vec<u8>> {
-    models::wait_live_edid_for(profile, expected, timeout)
+/// Select the best matching live EDID for `dump` across all connected DRM
+/// connectors for `profile` (handles dual identical monitors on mixed DP/HDMI).
+fn match_live_edid_in_dump(
+    dump: &[u8],
+    edids_before: &[models::DrmEdid],
+) -> (Option<models::DrmEdid>, Vec<usize>) {
+    for e in edids_before {
+        let offs = util::find_all(dump, &e.raw);
+        if !offs.is_empty() {
+            return (Some(e.clone()), offs);
+        }
+    }
+    (edids_before.first().cloned(), Vec::new())
+}
+
+fn edid_connector_unchanged(
+    profile: &ModelProfile,
+    before: Option<&models::DrmEdid>,
+) -> bool {
+    let Some(b) = before else { return false };
+    models::live_edids_for(profile)
+        .into_iter()
+        .find(|e| e.connector == b.connector)
+        .is_some_and(|e| e.raw == b.raw)
 }
 
 /// Resolve a companion sidecar/EDID path for an existing backup: prefer the
@@ -76,7 +97,7 @@ fn backup_full_with_hid(
         }
     };
 
-    let edid_before = live_edid(profile).ok();
+    let edids_before = models::live_edids_for(profile);
     let mut dump: Vec<u8> = Vec::with_capacity(FLASH_SIZE as usize);
     let pb = ui::bytes_bar(FLASH_SIZE as u64, "Scaler 8 MiB");
     let read_result = (|| -> io::Result<()> {
@@ -118,18 +139,12 @@ fn backup_full_with_hid(
     }
 
     let not_uniform = !(dump.iter().all(|&b| b == 0x00) || dump.iter().all(|&b| b == 0xFF));
-    let edid_offsets: Vec<usize> = edid_before
-        .as_ref()
-        .map(|e| util::find_all(&dump, e))
-        .unwrap_or_default();
+    let (chosen_edid, edid_offsets) = match_live_edid_in_dump(&dump, &edids_before);
+    let edid_before = chosen_edid.as_ref().map(|e| e.raw.clone());
 
     let exit_result = t.exit_isp_nonreset();
     sp2.finish();
-    let edid_after = live_edid(profile).ok();
-    let edid_unchanged = match (&edid_before, &edid_after) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    };
+    let edid_unchanged = edid_connector_unchanged(profile, chosen_edid.as_ref());
 
     let validated = repeat_error.is_none()
         && repeat_failures.is_empty()
@@ -290,7 +305,7 @@ fn backup_slot_with_hid(
         }
     };
 
-    let edid_before = live_edid(profile).ok();
+    let edids_before = models::live_edids_for(profile);
     let slot_base = active.start_bank as u32 * BANK_SIZE;
     let slot_len = 56 * BANK_SIZE;
     let mut dump: Vec<u8> = Vec::with_capacity(slot_len as usize);
@@ -351,18 +366,12 @@ fn backup_slot_with_hid(
 
     let not_uniform = !(dump.iter().all(|&x| x == 0x00) || dump.iter().all(|&x| x == 0xFF));
     let id_res = validate_scaler_image_for(&dump, profile);
-    let edid_offsets: Vec<usize> = edid_before
-        .as_ref()
-        .map(|e| util::find_all(&dump, e))
-        .unwrap_or_default();
+    let (chosen_edid, edid_offsets) = match_live_edid_in_dump(&dump, &edids_before);
+    let edid_before = chosen_edid.as_ref().map(|e| e.raw.clone());
 
     let exit_result = t.exit_isp_nonreset();
     sp2.finish();
-    let edid_after = live_edid(profile).ok();
-    let edid_unchanged = match (&edid_before, &edid_after) {
-        (Some(ea), Some(eb)) => ea == eb,
-        _ => false,
-    };
+    let edid_unchanged = edid_connector_unchanged(profile, chosen_edid.as_ref());
 
     let validated = crc_error.is_none()
         && crc_failures.is_empty()
@@ -464,7 +473,7 @@ fn backup_slot_with_hid(
     }
 }
 
-pub fn backup(out: Option<&Path>, full: bool, model_opt: Option<ModelId>) -> Result<()> {
+pub fn backup(out: Option<&Path>, full: bool, serial_opt: Option<&str>) -> Result<()> {
     let out = out
         .map(Path::to_path_buf)
         .unwrap_or_else(|| util::default_backup_path("scaler_backup", &[".json", ".edid"]));
@@ -476,7 +485,7 @@ pub fn backup(out: Option<&Path>, full: bool, model_opt: Option<ModelId>) -> Res
         }
     }
     let _lock = hidraw::session_lock()?;
-    let mon = models::select_monitor(model_opt)?;
+    let mon = models::select_monitor(serial_opt)?;
     ui::warn("entering ISP mode — screen will briefly blank/reset");
     if full {
         ui::note("full 8 MiB backup takes ~18 min — consider running under `systemd-inhibit --what=sleep:idle`");
@@ -499,10 +508,18 @@ fn fmt_slot_ver(id: &Option<SlotIdentity>) -> String {
     }
 }
 
-pub fn info(use_isp: bool, model_opt: Option<ModelId>) -> Result<()> {
+pub fn info(use_isp: bool, serial_opt: Option<&str>) -> Result<()> {
     let _lock = hidraw::session_lock()?;
-    let mon = models::select_monitor(model_opt)?;
+    let mon = models::select_monitor(serial_opt)?;
     let mut hid = Hidraw::open(&mon.hidraw)?;
+    let serial = match mon.serial {
+        Some(s) => Some(s),
+        None => query_monitor_serial(&mut hid).ok().flatten(),
+    };
+    let serial_row = serial
+        .as_deref()
+        .map(str::to_string)
+        .unwrap_or_else(|| ui::dim("(not set)"));
 
     if use_isp {
         ui::warn("entering ISP mode — screen will briefly blank/reset");
@@ -526,6 +543,7 @@ pub fn info(use_isp: bool, model_opt: Option<ModelId>) -> Result<()> {
             "RTD2739 Scaler · Dual-Slot Status",
             &[
                 ("Model", models::format_model_label(mon.profile)),
+                ("Serial", serial_row),
                 (
                     "Running FW",
                     format!(
@@ -637,6 +655,7 @@ pub fn info(use_isp: bool, model_opt: Option<ModelId>) -> Result<()> {
         "RTD2739 Scaler · Dual-Slot Inspection",
         &[
             ("Model", models::format_model_label(mon.profile)),
+            ("Serial", serial_row),
             (
                 "Running FW",
                 format!(
@@ -816,17 +835,11 @@ fn detect_full_dump_profile(data: &[u8], a: &SlotRecord, b: &SlotRecord) -> Resu
     found.ok_or_else(|| err("8 MiB dump has no populated Slot A or Slot B identity header").into())
 }
 
-pub fn check_image(path: &Path, model_opt: Option<ModelId>) -> Result<()> {
+pub fn check_image(path: &Path) -> Result<()> {
     let data = fs::read(path)?;
     match data.len() {
         n if n == 56 * BANK_SIZE as usize => {
-            let (id, profile) = match model_opt {
-                Some(mid) => {
-                    let p = models::profile(mid);
-                    (validate_scaler_image_for(&data, p)?, p)
-                }
-                None => detect_scaler_image_profile(&data)?,
-            };
+            let (id, profile) = detect_scaler_image_profile(&data)?;
             let non_blank = data
                 .as_chunks::<{ BANK_SIZE as usize }>()
                 .0
@@ -882,10 +895,7 @@ pub fn check_image(path: &Path, model_opt: Option<ModelId>) -> Result<()> {
             let a = parse_slot(&data[TABLE_A_OFFSET..TABLE_A_OFFSET + 20])?;
             let b = parse_slot(&data[TABLE_B_OFFSET..TABLE_B_OFFSET + 20])?;
             check_geometry(&a, &b)?;
-            let profile = match model_opt {
-                Some(mid) => models::profile(mid),
-                None => detect_full_dump_profile(&data, &a, &b)?,
-            };
+            let profile = detect_full_dump_profile(&data, &a, &b)?;
             let fa = &data[a.flag_addr() as usize..a.flag_addr() as usize + a.flag_len as usize];
             let fb = &data[b.flag_addr() as usize..b.flag_addr() as usize + b.flag_len as usize];
             let off_a = slot_identity_addr(a.start_bank) as usize;
@@ -1282,37 +1292,17 @@ pub fn verify(
     image_path: &Path,
     full: bool,
     slot: Option<SlotChoice>,
-    model_opt: Option<ModelId>,
+    serial_opt: Option<&str>,
 ) -> Result<()> {
     // Offline pre-check: validate image & identify its target model with zero USB I/O.
     let data = fs::read(image_path)?;
     let img_profile = match data.len() {
-        n if n == 56 * BANK_SIZE as usize => match model_opt {
-            Some(mid) => {
-                let p = models::profile(mid);
-                validate_scaler_image_for(&data, p)?;
-                p
-            }
-            None => detect_scaler_image_profile(&data)?.1,
-        },
+        n if n == 56 * BANK_SIZE as usize => detect_scaler_image_profile(&data)?.1,
         n if n == FLASH_SIZE as usize => {
             let a = parse_slot(&data[TABLE_A_OFFSET..TABLE_A_OFFSET + 20])?;
             let b = parse_slot(&data[TABLE_B_OFFSET..TABLE_B_OFFSET + 20])?;
             check_geometry(&a, &b)?;
-            match model_opt {
-                Some(mid) => {
-                    let p = models::profile(mid);
-                    let off_a = slot_identity_addr(a.start_bank) as usize;
-                    let off_b = slot_identity_addr(b.start_bank) as usize;
-                    let id_a = check_slot_identity_if_present("A", &data[off_a..off_a + SLOT_IDENTITY_LEN], p)?;
-                    let id_b = check_slot_identity_if_present("B", &data[off_b..off_b + SLOT_IDENTITY_LEN], p)?;
-                    if id_a.is_none() && id_b.is_none() {
-                        return Err(err("8 MiB dump has no populated Slot A or Slot B identity header").into());
-                    }
-                    p
-                }
-                None => detect_full_dump_profile(&data, &a, &b)?,
-            }
+            detect_full_dump_profile(&data, &a, &b)?
         }
         n => {
             return Err(err(format!(
@@ -1325,7 +1315,7 @@ pub fn verify(
     };
 
     let _lock = hidraw::session_lock()?;
-    let mon = models::select_monitor(model_opt)?;
+    let mon = models::select_monitor(serial_opt)?;
     if img_profile.id != mon.profile.id {
         return Err(err(format!(
             "cross-model refusal: image is for {}, connected monitor is {}",
@@ -1420,18 +1410,15 @@ pub fn flash(
     backup_opt: Option<&Path>,
     no_backup: bool,
     from_slot: Option<SlotChoice>,
-    model_opt: Option<ModelId>,
+    serial_opt: Option<&str>,
     yes: bool,
 ) -> Result<()> {
     if no_backup && backup_opt.is_some() {
         return Err(err("--no-backup cannot be combined with --backup").into());
     }
     // --- Offline gate 1: validated 56-bank payload (direct or from 8 MiB backup)
-    let (image, img_id, img_profile, image_src) = load_scaler_payload_for(
-        image_path,
-        from_slot,
-        model_opt.map(models::profile),
-    )?;
+    let (image, img_id, img_profile, image_src) =
+        load_scaler_payload_for(image_path, from_slot, None)?;
     let image_sha = util::sha256_hex(&image);
 
     // --- Offline gate 2: check existing --backup or overwrite refusal before USB
@@ -1450,7 +1437,7 @@ pub fn flash(
 
     // --- Live target detection & cross-model gate (non-intrusive RID 0x01) ---
     let _lock = hidraw::session_lock()?;
-    let mon = models::select_monitor(model_opt)?;
+    let mon = models::select_monitor(serial_opt)?;
     if img_profile.id != mon.profile.id {
         return Err(err(format!(
             "cross-model refusal: image is for {}, connected monitor is {}",
@@ -1527,6 +1514,7 @@ pub fn flash(
     )?;
 
     // --- Optional backup + ISP flash + reset -------------------------------
+    let edids_before = models::live_edids_for(mon.profile);
     let mut hid = Hidraw::open(&mon.hidraw)?;
     let (slots_opt, baseline_edid, saved_backup, took_backup) = match plan {
         BackupPlan::Existing { path, slots, edid } => (Some(slots), edid, Some(path), false),
@@ -1579,9 +1567,16 @@ pub fn flash(
         )).into());
     }
     let sp2 = ui::spinner("Waiting for DisplayPort EDID link retrain…");
-    let edid_now = wait_live_edid(mon.profile, &baseline_edid, Duration::from_secs(10));
+    // When multiple identical monitors are connected, verify EVERY matching
+    // connector matches its pre-flash snapshot so the rebooted unit is checked too.
+    let edid_ok = if !edids_before.is_empty() {
+        models::wait_live_edids_for(mon.profile, &edids_before, Duration::from_secs(10))
+            && edids_before.iter().any(|e| e.raw == baseline_edid)
+    } else {
+        models::wait_live_edid_for(mon.profile, &baseline_edid, Duration::from_secs(10)).as_deref()
+            == Some(baseline_edid.as_slice())
+    };
     sp2.finish();
-    let edid_ok = edid_now.as_deref() == Some(baseline_edid.as_slice());
     let edid_str = if edid_ok {
         ui::badge_ok("matches baseline")
     } else {

@@ -2,7 +2,10 @@
 //! non-intrusive monitor auto-detection, and interactive multi-monitor selection.
 
 use crate::hidraw::{self, Hidraw, HidrawInfo};
-use crate::scaler::{query_running_info, RunningInfo, SlotIdentity, IFACE, PID, REQUIRED_REPORT_IDS, VID};
+use crate::scaler::{
+    query_monitor_serial, query_running_info, RunningInfo, SlotIdentity, IFACE, PID,
+    REQUIRED_REPORT_IDS, VID,
+};
 use crate::ui;
 use crate::util::{self, err, Result};
 use std::fs;
@@ -11,11 +14,9 @@ use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelId {
-    /// MSI MPG 272URX QD-OLED (live-verified)
     Mpg272urx,
-    /// MSI MPG 322URX QD-OLED (EXPERIMENTAL — unverified on live hardware)
     Mpg322urx,
 }
 
@@ -165,10 +166,17 @@ pub fn all_msi_edids() -> Vec<DrmEdid> {
     all_msi_edids_in(Path::new("/sys/class/drm"))
 }
 
-pub fn live_edid_for(profile: &ModelProfile) -> io::Result<Vec<u8>> {
+pub fn live_edids_for(profile: &ModelProfile) -> Vec<DrmEdid> {
     all_msi_edids()
         .into_iter()
-        .find(|e| e.mfg == profile.edid_mfg && e.product_code == profile.edid_product)
+        .filter(|e| e.mfg == profile.edid_mfg && e.product_code == profile.edid_product)
+        .collect()
+}
+
+pub fn live_edid_for(profile: &ModelProfile) -> io::Result<Vec<u8>> {
+    live_edids_for(profile)
+        .into_iter()
+        .next()
         .map(|e| e.raw)
         .ok_or_else(|| {
             err(format!(
@@ -179,7 +187,33 @@ pub fn live_edid_for(profile: &ModelProfile) -> io::Result<Vec<u8>> {
 }
 
 /// DisplayPort link retraining can lag USB HID re-enumeration after reset;
-/// poll briefly for the baseline EDID before flagging a mismatch.
+/// poll briefly until every matching connector's EDID matches its pre-reset
+/// snapshot (handling dual identical monitors where one connector stayed up).
+pub fn wait_live_edids_for(
+    profile: &ModelProfile,
+    expected: &[DrmEdid],
+    timeout: Duration,
+) -> bool {
+    let start = Instant::now();
+    loop {
+        let cur = live_edids_for(profile);
+        let all_match = !expected.is_empty()
+            && expected.iter().all(|exp| {
+                cur.iter()
+                    .find(|c| c.connector == exp.connector)
+                    .is_some_and(|c| c.raw == exp.raw)
+            });
+        if all_match {
+            return true;
+        }
+        if start.elapsed() >= timeout {
+            return false;
+        }
+        sleep(Duration::from_millis(500));
+    }
+}
+
+/// Poll briefly for a single baseline EDID (used when baseline came from a saved backup file).
 pub fn wait_live_edid_for(
     profile: &ModelProfile,
     expected: &[u8],
@@ -188,11 +222,12 @@ pub fn wait_live_edid_for(
     let start = Instant::now();
     let mut last = None;
     loop {
-        if let Ok(edid) = live_edid_for(profile) {
-            if edid == expected {
-                return Some(edid);
-            }
-            last = Some(edid);
+        let cur = live_edids_for(profile);
+        if let Some(m) = cur.iter().find(|e| e.raw == expected) {
+            return Some(m.raw.clone());
+        }
+        if let Some(first) = cur.into_iter().next() {
+            last = Some(first.raw);
         }
         if start.elapsed() >= timeout {
             return last;
@@ -238,6 +273,9 @@ pub struct DetectedMonitor {
     pub profile: &'static ModelProfile,
     pub hidraw: HidrawInfo,
     pub running: RunningInfo,
+    /// Per-unit monitor serial (`5800130`), queried only when disambiguating
+    /// multiple monitors or matching `--serial` (never written into sidecars).
+    pub serial: Option<String>,
     pub edid_matched: bool,
 }
 
@@ -250,10 +288,12 @@ fn usb_port_label(info: &HidrawInfo) -> String {
 }
 
 /// Enumerate every connected `1462:3FA4` IF0 hidraw node and identify it via
-/// non-intrusive RID `0x01` queries (`58001<0`, `5800140`, `5800150`, `58001?0`).
+/// non-intrusive RID `0x01` queries (`58001<0`, `5800140`, `5800150`, `58001?0`),
+/// plus `5800130` serial when `query_serial` is true (multiple monitors or `--serial`).
 /// Returns `(supported_monitors, unrecognized_descriptions)`.
-pub fn detect_monitors() -> Result<(Vec<DetectedMonitor>, Vec<String>)> {
+pub fn detect_monitors(query_serial: bool) -> Result<(Vec<DetectedMonitor>, Vec<String>)> {
     let nodes = hidraw::find_all(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS);
+    let need_serial = query_serial || nodes.len() > 1;
     let edids = all_msi_edids();
     let mut supported = Vec::new();
     let mut unknown = Vec::new();
@@ -266,6 +306,11 @@ pub fn detect_monitors() -> Result<(Vec<DetectedMonitor>, Vec<String>)> {
                 info.node.display()
             ))
         })?;
+        let serial = if need_serial {
+            query_monitor_serial(&mut hid).ok().flatten()
+        } else {
+            None
+        };
         match match_by_live(running.model_index, &running.panel) {
             Some(p) => {
                 let edid_matched = check_edid_consistency(p, &edids)?;
@@ -273,6 +318,7 @@ pub fn detect_monitors() -> Result<(Vec<DetectedMonitor>, Vec<String>)> {
                     profile: p,
                     hidraw: info,
                     running,
+                    serial,
                     edid_matched,
                 });
             }
@@ -291,25 +337,34 @@ pub fn detect_monitors() -> Result<(Vec<DetectedMonitor>, Vec<String>)> {
 }
 
 /// Auto-detect and select the target monitor:
-/// - If `--model` is supplied, narrows to connected monitors of that model (erroring
-///   if none match).
+/// - Applies optional `--serial` filter (erroring if none match).
 /// - If exactly one supported monitor matches, uses it automatically.
 /// - If multiple supported monitors match, prompts the user interactively on a TTY
-///   (or refuses off-TTY with instructions to pass `--model`).
-pub fn select_monitor(explicit: Option<ModelId>) -> Result<DetectedMonitor> {
-    let (mut mons, unknown) = detect_monitors()?;
-    if let Some(id) = explicit {
-        let want = profile(id);
-        let found_models: Vec<&str> = mons.iter().map(|m| m.profile.slug).collect();
-        mons.retain(|m| m.profile.id == id);
+///   showing model, serial (`5800130`), FW, hidraw node, and USB port (or refuses
+///   off-TTY instructing to pass `--serial`).
+pub fn select_monitor(explicit_serial: Option<&str>) -> Result<DetectedMonitor> {
+    let (mut mons, unknown) = detect_monitors(explicit_serial.is_some())?;
+    if let Some(want_sn) = explicit_serial {
+        let avail: Vec<String> = mons
+            .iter()
+            .map(|m| {
+                m.serial
+                    .clone()
+                    .unwrap_or_else(|| format!("(no serial on usb {})", usb_port_label(&m.hidraw)))
+            })
+            .collect();
+        mons.retain(|m| {
+            m.serial
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(want_sn))
+        });
         if mons.is_empty() {
-            let detail = if found_models.is_empty() {
+            let detail = if avail.is_empty() {
                 "no supported MSI monitor detected on USB (1462:3fa4)".into()
             } else {
                 format!(
-                    "requested --model {}, but connected monitor(s) are: {}",
-                    want.slug,
-                    found_models.join(", ")
+                    "no connected monitor with --serial {want_sn:?} (available: {})",
+                    avail.join(", ")
                 )
             };
             return Err(err(detail).into());
@@ -356,10 +411,15 @@ fn prompt_pick_monitor(mut mons: Vec<DetectedMonitor>) -> Result<DetectedMonitor
                 3 => "[4]",
                 _ => "[*]",
             };
+            let sn = m
+                .serial
+                .as_deref()
+                .map(|s| format!("  ·  S/N {s}"))
+                .unwrap_or_default();
             (
                 label,
                 format!(
-                    "{}  ·  FW.{}  ·  {} (usb {})",
+                    "{}{sn}  ·  FW.{}  ·  {} (usb {})",
                     format_model_label(m.profile),
                     m.running.fw_version,
                     m.hidraw.node.display(),
@@ -371,7 +431,7 @@ fn prompt_pick_monitor(mut mons: Vec<DetectedMonitor>) -> Result<DetectedMonitor
     ui::card("Multiple Supported Monitors Detected", &rows);
     if !io::stdin().is_terminal() {
         return Err(err(
-            "multiple supported monitors connected and stdin is not a terminal — pass --model <mpg272urx|mpg322urx>",
+            "multiple supported monitors connected and stdin is not a terminal — pass --serial <sn>",
         )
         .into());
     }
@@ -390,15 +450,14 @@ fn prompt_pick_monitor(mut mons: Vec<DetectedMonitor>) -> Result<DetectedMonitor
 }
 
 /// Resolve the target model profile when `1462:3FA4` is absent and the MCU is
-/// already sitting in `0416:3F00` LDROM bootloader mode: uses `--model` when
-/// provided, otherwise falls back to connected MSI DRM EDID(s) (which remain
-/// active while the MCU is in LDROM).
-pub fn select_profile_for_ldrom(explicit: Option<ModelId>) -> Result<&'static ModelProfile> {
-    if let Some(id) = explicit {
-        let p = profile(id);
-        warn_if_experimental(p);
-        return Ok(p);
-    }
+/// already sitting in `0416:3F00` LDROM bootloader mode: cross-checks connected
+/// MSI DRM EDID(s) (which remain active while the MCU is in LDROM), returning
+/// `(profile, edid_verified)`. If no MSI EDID is visible (USB-only recovery),
+/// falls back to `image_profile` with `edid_verified = false` so the
+/// confirmation card warns the operator before flashing.
+pub fn select_profile_for_ldrom(
+    image_profile: &'static ModelProfile,
+) -> Result<(&'static ModelProfile, bool)> {
     let mut matched: Vec<&'static ModelProfile> = Vec::new();
     for e in all_msi_edids() {
         if let Some(p) = match_by_edid(e.mfg, e.product_code) {
@@ -407,14 +466,9 @@ pub fn select_profile_for_ldrom(explicit: Option<ModelId>) -> Result<&'static Mo
             }
         }
     }
-    let chosen = match matched.len() {
-        0 => {
-            return Err(err(
-                "MCU is in LDROM recovery (0416:3f00) and no supported MSI DRM EDID was found — pass --model <mpg272urx|mpg322urx>",
-            )
-            .into());
-        }
-        1 => matched[0],
+    let (chosen, verified) = match matched.len() {
+        0 => (image_profile, false),
+        1 => (matched[0], true),
         _ => {
             let rows: Vec<(&str, String)> = matched
                 .iter()
@@ -431,7 +485,7 @@ pub fn select_profile_for_ldrom(explicit: Option<ModelId>) -> Result<&'static Mo
             ui::card("LDROM Recovery · Multiple MSI Monitors Visible via EDID", &rows);
             if !io::stdin().is_terminal() {
                 return Err(err(
-                    "multiple MSI monitors visible in LDROM recovery — pass --model <mpg272urx|mpg322urx>",
+                    "multiple MSI monitors visible via EDID in LDROM recovery and stdin is not a terminal — disconnect other MSI monitors or run interactively",
                 )
                 .into());
             }
@@ -446,11 +500,11 @@ pub fn select_profile_for_ldrom(explicit: Option<ModelId>) -> Result<&'static Mo
                 .ok()
                 .filter(|&n| n >= 1 && n <= max)
                 .ok_or_else(|| err("invalid selection"))?;
-            matched[idx - 1]
+            (matched[idx - 1], true)
         }
     };
     warn_if_experimental(chosen);
-    Ok(chosen)
+    Ok((chosen, verified))
 }
 
 #[cfg(test)]

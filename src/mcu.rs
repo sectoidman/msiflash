@@ -6,7 +6,7 @@
 //! written; CMD_ERASE_ALL is deliberately not implemented.
 
 use crate::hidraw::{self, HidIo, Hidraw};
-use crate::models::{self, ModelId, ModelProfile};
+use crate::models::{self, ModelProfile};
 use crate::scaler::{Tunnel, IFACE, PID, REQUIRED_REPORT_IDS, VID};
 use crate::ui;
 use crate::util::{self, be32, err, le16, le32, Result};
@@ -334,19 +334,20 @@ fn scaler_probe(io: &mut dyn HidIo) -> io::Result<()> {
 }
 
 /// Send 0xA0 bootloader entry, close the old 1462:3FA4 handle before waiting,
-/// and wait for 0416:3F00 to become accessible.
-fn enter_ldrom(mut hid: Hidraw) -> Result<Hidraw> {
+/// and wait for 0416:3F00 at the same physical USB port to become accessible.
+fn enter_ldrom(mut hid: Hidraw, usb_syspath: Option<&Path>) -> Result<Hidraw> {
     let mut pkt = [0u8; 64];
     pkt[0] = 0x01;
     pkt[1] = 0xA0;
     hid.write(&pkt)?;
     drop(hid);
     sleep(Duration::from_secs(2));
-    Ok(hidraw::wait_and_open(
+    Ok(hidraw::wait_and_open_for(
         LDROM_VID,
         LDROM_PID,
         None,
         &[],
+        usb_syspath,
         Duration::from_secs(10),
     )?)
 }
@@ -464,9 +465,9 @@ fn mcu_base_rows(b0: &B0Info, pdid: u32, ldrom_fwver: Option<u8>) -> Vec<(&'stat
     ]
 }
 
-pub fn info(model_opt: Option<ModelId>) -> Result<()> {
+pub fn info(serial_opt: Option<&str>) -> Result<()> {
     let _lock = hidraw::session_lock()?;
-    let mon = match models::select_monitor(model_opt) {
+    let mon = match models::select_monitor(serial_opt) {
         Ok(m) => m,
         Err(e) => {
             if hidraw::find(LDROM_VID, LDROM_PID, None, &[]).is_ok() {
@@ -491,9 +492,9 @@ pub fn info(model_opt: Option<ModelId>) -> Result<()> {
 
 /// Read-only LDROM round-trip (§4.2a): reboot to bootloader, query, return.
 /// No flash writes; USB re-enumerates, DisplayPort unaffected.
-pub fn ldrom_info(model_opt: Option<ModelId>, yes: bool) -> Result<()> {
+pub fn ldrom_info(serial_opt: Option<&str>, yes: bool) -> Result<()> {
     let _lock = hidraw::session_lock()?;
-    let mon = models::select_monitor(model_opt)?;
+    let mon = models::select_monitor(serial_opt)?;
     let mut confirm_rows = vec![
         ("Model", models::format_model_label(mon.profile)),
         ("Action", "Reboot MCU into LDROM bootloader (0416:3f00) and back".into()),
@@ -518,7 +519,7 @@ pub fn ldrom_info(model_opt: Option<ModelId>, yes: bool) -> Result<()> {
     let pdid_before = parse_b2(&aprom_query(&mut hid, 0xB2)?);
 
     let sp = ui::spinner("Rebooting MCU into LDROM (0416:3f00) & querying config…");
-    let mut ld_hid = enter_ldrom(hid)?;
+    let mut ld_hid = enter_ldrom(hid, mon.hidraw.usb_syspath.as_deref())?;
     let query_res = ldrom_query_and_return(&mut ld_hid);
     drop(ld_hid); // close disconnected LDROM handle before waiting for APROM
     sp.finish();
@@ -575,15 +576,9 @@ pub fn ldrom_info(model_opt: Option<ModelId>, yes: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn check_image(path: &Path, model_opt: Option<ModelId>) -> Result<()> {
+pub fn check_image(path: &Path) -> Result<()> {
     let img = fs::read(path)?;
-    let (meta, profile) = match model_opt {
-        Some(id) => {
-            let p = models::profile(id);
-            (validate_aprom_for(&img, p.model_index)?, p)
-        }
-        None => detect_aprom_profile(&img)?,
-    };
+    let (meta, profile) = detect_aprom_profile(&img)?;
     let sum = aprom_sum16(&img);
     ui::card(
         "NUC1261SE4AE · APROM Image Validation",
@@ -606,23 +601,17 @@ pub fn check_image(path: &Path, model_opt: Option<ModelId>) -> Result<()> {
 /// Gated APROM-only update (§4.3). Supports normal APROM-to-LDROM entry on
 /// `1462:3FA4` AND automatic LDROM recovery when `0416:3F00` is already present.
 /// LDROM and CONFIG are never modified.
-pub fn flash(image_path: &Path, model_opt: Option<ModelId>, yes: bool) -> Result<()> {
+pub fn flash(image_path: &Path, serial_opt: Option<&str>, yes: bool) -> Result<()> {
     // Offline pre-check: validate image structure & identify target model with zero USB I/O.
     let img = fs::read(image_path)?;
-    let (v, img_profile) = match model_opt {
-        Some(id) => {
-            let p = models::profile(id);
-            (validate_aprom_for(&img, p.model_index)?, p)
-        }
-        None => detect_aprom_profile(&img)?,
-    };
+    let (v, img_profile) = detect_aprom_profile(&img)?;
     let sha = util::sha256_hex(&img);
     let sum = aprom_sum16(&img);
 
     let _lock = hidraw::session_lock()?;
     let (mut ld_hid, recovery_mode, target_profile, usb_syspath) =
         if !hidraw::find_all(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS).is_empty() {
-            let mon = models::select_monitor(model_opt)?;
+            let mon = models::select_monitor(serial_opt)?;
             if img_profile.id != mon.profile.id {
                 return Err(err(format!(
                     "cross-model refusal: image is for {} ({:#04x}), connected monitor is {} ({:#04x})",
@@ -659,20 +648,29 @@ pub fn flash(image_path: &Path, model_opt: Option<ModelId>, yes: bool) -> Result
                 &rows,
             )?;
             let sp = ui::spinner("Rebooting MCU into LDROM (0416:3f00)…");
-            let ld = enter_ldrom(hid)?;
+            let ld = enter_ldrom(hid, mon.hidraw.usb_syspath.as_deref())?;
             sp.finish();
             (ld, false, mon.profile, mon.hidraw.usb_syspath)
         } else if let Ok(ld_dev) = hidraw::find(LDROM_VID, LDROM_PID, None, &[]) {
-            let prof = models::select_profile_for_ldrom(model_opt)?;
+            let (prof, edid_verified) = models::select_profile_for_ldrom(img_profile)?;
             if img_profile.id != prof.id {
                 return Err(err(format!(
-                    "cross-model refusal: image is for {} ({:#04x}), selected LDROM target is {} ({:#04x})",
+                    "cross-model refusal: image is for {} ({:#04x}), connected monitor EDID is {} ({:#04x})",
                     img_profile.slug, img_profile.model_index, prof.slug, prof.model_index
                 ))
                 .into());
             }
+            let model_str = if edid_verified {
+                models::format_model_label(prof)
+            } else {
+                format!(
+                    "{}  {}",
+                    models::format_model_label(prof),
+                    ui::badge_warn("from image — no live EDID visible to cross-check")
+                )
+            };
             let mut rows = vec![
-                ("Model", models::format_model_label(prof)),
+                ("Model", model_str),
                 ("Device", ui::badge_warn("0416:3f00 LDROM already active (1462:3fa4 absent)")),
                 ("Image", format!("{}  ({} bytes)", ui::bold(image_path.display()), ui::commas(img.len()))),
                 ("SHA-256", sha.clone()),

@@ -5,7 +5,7 @@ Linux firmware tool for **MSI MPG QD-OLED** monitors, built as a single static R
 - **MSI MPG 272URX QD-OLED** (`mpg272urx`) — live-verified end-to-end across all three subsystems.
 - **MSI MPG 322URX QD-OLED** (`mpg322urx`) — **EXPERIMENTAL** (statically validated; unverified on live hardware — flash/write operations are enabled at your own risk).
 
-Requires the monitor's USB upstream cable connected to your Linux host. Connected monitors are auto-detected non-intrusively (if multiple supported monitors are attached, `msiflash` prompts you to choose, or pass `--model <mpg272urx|mpg322urx>`). Operations are read-only by default; every flash command requires explicit confirmation (`FLASH` or `--yes`), and cross-model images are always refused.
+Requires the monitor's USB upstream cable connected to your Linux host. Connected monitors are auto-detected non-intrusively (if multiple supported monitors are attached, `msiflash` shows each unit's model, serial number, and USB port and prompts you to choose, or pass `--serial <sn>`). Operations are read-only by default; every flash command requires explicit confirmation (`FLASH` or `--yes`), and cross-model images are always refused.
 
 ## Supported subsystems
 
@@ -76,7 +76,7 @@ msiflash hub flash hub_backup.bin --backup hub_backup.bin
 msiflash mcu flash MPG272URX_UART_ALED_M22_V6_1.bin
 ```
 
-Additional read-only commands: `scaler info --isp` (both A/B slots, live protection/SR & `#WP` registers), `scaler verify <image> [--full]` (fast hardware CRC ~2–5 s or byte-for-byte), `hub backup`, and `mcu ldrom-info` (gated read-only LDROM probe; reboots MCU briefly, no flash writes). Pass `--model <mpg272urx|mpg322urx>` anywhere to pin a model explicitly (otherwise auto-detected, with an interactive picker when multiple supported monitors are connected). For `scaler flash`, pass `--from-slot a|b` when rolling back from an 8 MiB dump, or `--no-backup` to skip the pre-flash backup and rely on A/B redundancy (still verifies the live bank-0 partition table and EDID).
+Additional read-only commands: `scaler info --isp` (both A/B slots, live protection/SR & `#WP` registers), `scaler verify <image> [--full]` (fast hardware CRC ~2–5 s or byte-for-byte), `hub backup`, and `mcu ldrom-info` (gated read-only LDROM probe; reboots MCU briefly, no flash writes). Pass `--serial <sn>` (shown by `scaler info`) to target a specific unit non-interactively when multiple monitors are attached. For `scaler flash`, pass `--from-slot a|b` when rolling back from an 8 MiB dump, or `--no-backup` to skip the pre-flash backup and rely on A/B redundancy (still verifies the live bank-0 partition table and EDID).
 
 <details>
 <summary>Example flash output (scaler, USB-C PD, and MCU)</summary>

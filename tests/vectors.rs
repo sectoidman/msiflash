@@ -258,6 +258,26 @@ fn zero_isp_rid01_version_query_vectors() {
     assert_eq!(m.writes[0][..fw_out.len()], fw_out[..]);
     assert_eq!(m.writes[3][..pn_out.len()], pn_out[..]);
 
+    // Per-unit serial query (5800130, CR-terminated, no length prefix)
+    let sn_out = hx(&v, &format!("{base}/serial_out_hex"));
+    let sn_in = pad64(hx(&v, &format!("{base}/serial_in_prefix_redacted_hex")));
+    assert_eq!(encode_rid01_get(b"5800130").unwrap()[..sn_out.len()], sn_out[..]);
+    let mut m_sn = MockIo {
+        writes: vec![],
+        responses: VecDeque::from([sn_in.clone()]),
+    };
+    assert_eq!(
+        query_monitor_serial(&mut m_sn).unwrap().as_deref(),
+        Some(v.pointer(&format!("{base}/serial_decoded_redacted")).unwrap().as_str().unwrap())
+    );
+    assert_eq!(m_sn.writes[0][..sn_out.len()], sn_out[..]);
+    // Blank/RMA serial (`5b00130\r`) decodes cleanly as Ok(None)
+    let blank_sn = pad64(b"\x015b00130\r".to_vec());
+    assert_eq!(decode_rid01_serial(&blank_sn).unwrap(), None);
+    let mut bad_sn = sn_in;
+    bad_sn[1] = b'X';
+    assert!(decode_rid01_serial(&bad_sn).is_err());
+
     // Malformed prefix / missing CR refused
     let mut bad = fw_in;
     bad[1] = b'X';

@@ -4,7 +4,6 @@
 use clap::{Parser, Subcommand};
 use msiflash::{
     hub, mcu,
-    models::ModelId,
     scaler_ops::{self, SlotChoice},
     ui,
     util::Result,
@@ -19,17 +18,17 @@ use std::process::ExitCode;
     long_about = "Firmware backup, inspection, validation, and gated flashing for MSI MPG QD-OLED\n\
         monitors.\n\n\
         Supported models (auto-detected on USB; prompts if multiple are connected):\n  \
-        - mpg272urx: MSI MPG 272URX QD-OLED (live-verified on hardware)\n  \
-        - mpg322urx: MSI MPG 322URX QD-OLED [EXPERIMENTAL]\n    \
+        - MSI MPG 272URX QD-OLED (live-verified on hardware)\n  \
+        - MSI MPG 322URX QD-OLED [EXPERIMENTAL]\n    \
           WARNING: MPG 322URX support is EXPERIMENTAL and unverified on live hardware.\n    \
           Flash/write operations on MPG 322URX are enabled at your own risk; cross-model\n    \
           images are still refused.",
     version
 )]
 struct Cli {
-    /// Monitor model (default: auto-detect connected monitor; prompt if multiple are attached)
-    #[arg(long, global = true, value_enum)]
-    model: Option<ModelId>,
+    /// Target a specific monitor by its per-unit serial number (from `scaler info`)
+    #[arg(long, global = true)]
+    serial: Option<String>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -63,16 +62,15 @@ enum ScalerCmd {
               Queries the running firmware over HID Report ID 0x05 (`CA` commands on\n    \
               debug slave 0x6E/0x6A) for the inactive-slot target (`start_bank`,\n    \
               `fw_code_size`, `user_flag_addr`) and over HID Report ID 0x01 ASCII GET\n    \
-              commands for the running FW version, model index, controller, and panel.\n    \
-              Does not halt the scaler MCU or read raw flash, so it shows only the\n    \
-              running slot's version.\n\n  \
+              commands for the running FW version, serial number, model index,\n    \
+              controller, and panel. Does not halt the scaler MCU or read raw flash,\n    \
+              so it shows only the running slot's version.\n\n  \
             - --isp (ISP flash read; WARNING: briefly blanks/resets the screen):\n    \
               Runs the live queries first, then enters Realtek ISP mode (0x94/0x95,\n    \
-              halting the MCU), verifies scaler 0x47 + GD25Q64C JEDEC, and reads\n    \
-              146 bytes directly from SPI flash (40-byte bank-0 partition table, both\n    \
-              5-byte A/B commit flags, and both 48-byte +0x00F800 slot headers) to\n    \
-              display both Slot A and Slot B FW versions and cross-check live `CA`\n    \
-              replies against bank 0."
+              halting the MCU), reads scaler ID, SPI JEDEC, live SR1/2/3 & #WP\n    \
+              registers, the 40-byte bank-0 partition table, both 5-byte A/B commit\n    \
+              flags, and both 48-byte +0x00F800 slot headers to display both Slot A\n    \
+              and Slot B FW versions and cross-check live `CA` replies against bank 0."
     )]
     Info {
         /// Also enter ISP to read bank-0 table, flags & both Slot A/B versions (WARNING: briefly blanks screen)
@@ -255,14 +253,14 @@ enum McuCmd {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
-    let model = cli.model;
+    let serial = cli.serial.as_deref();
     match cli.cmd {
         Cmd::Scaler { cmd } => match cmd {
-            ScalerCmd::Backup { out, full } => scaler_ops::backup(out.as_deref(), full, model),
-            ScalerCmd::Info { isp } => scaler_ops::info(isp, model),
-            ScalerCmd::CheckImage { image } => scaler_ops::check_image(&image, model),
+            ScalerCmd::Backup { out, full } => scaler_ops::backup(out.as_deref(), full, serial),
+            ScalerCmd::Info { isp } => scaler_ops::info(isp, serial),
+            ScalerCmd::CheckImage { image } => scaler_ops::check_image(&image),
             ScalerCmd::Verify { image, full, slot } => {
-                scaler_ops::verify(&image, full, slot, model)
+                scaler_ops::verify(&image, full, slot, serial)
             }
             ScalerCmd::Flash {
                 image,
@@ -270,21 +268,21 @@ fn run() -> Result<()> {
                 no_backup,
                 from_slot,
                 yes,
-            } => scaler_ops::flash(&image, backup.as_deref(), no_backup, from_slot, model, yes),
+            } => scaler_ops::flash(&image, backup.as_deref(), no_backup, from_slot, serial, yes),
         },
         Cmd::Hub { cmd } => match cmd {
-            HubCmd::Backup { out } => hub::backup(out.as_deref(), model),
-            HubCmd::Info => hub::info(model),
-            HubCmd::CheckImage { image } => hub::check_image(&image, model),
+            HubCmd::Backup { out } => hub::backup(out.as_deref(), serial),
+            HubCmd::Info => hub::info(serial),
+            HubCmd::CheckImage { image } => hub::check_image(&image),
             HubCmd::Flash { image, backup, yes } => {
-                hub::flash_pd(&image, backup.as_deref(), model, yes)
+                hub::flash_pd(&image, backup.as_deref(), serial, yes)
             }
         },
         Cmd::Mcu { cmd } => match cmd {
-            McuCmd::Info => mcu::info(model),
-            McuCmd::LdromInfo { yes } => mcu::ldrom_info(model, yes),
-            McuCmd::CheckImage { image } => mcu::check_image(&image, model),
-            McuCmd::Flash { image, yes } => mcu::flash(&image, model, yes),
+            McuCmd::Info => mcu::info(serial),
+            McuCmd::LdromInfo { yes } => mcu::ldrom_info(serial, yes),
+            McuCmd::CheckImage { image } => mcu::check_image(&image),
+            McuCmd::Flash { image, yes } => mcu::flash(&image, serial, yes),
         },
     }
 }
