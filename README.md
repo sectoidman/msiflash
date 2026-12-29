@@ -23,7 +23,7 @@ sudo make install      # installs /usr/local/bin/msiflash + /etc/udev/rules.d/72
 sudo make uninstall    # removes binary + udev rules
 ```
 
-On Arch, a `PKGBUILD` is provided (`makepkg -si`). Packagers can override `PREFIX`, `UDEVDIR`, and `DESTDIR` (udev reload is skipped when `DESTDIR` is set).
+On Arch, a `PKGBUILD` is provided (`makepkg -si`). Packagers can override `PREFIX`, `UDEVDIR`, and `DESTDIR` (udev reload is skipped when `DESTDIR` is set). To preview the terminal UI offline without touching hardware, run `make preview`.
 
 ### Unprivileged access (udev)
 
@@ -75,11 +75,12 @@ msiflash mcu flash MPG272URX_UART_ALED_M22_V6_1.bin
 
 Additional read-only commands: `scaler info --isp` (both A/B slots), `scaler verify <image> [--full]` (fast hardware CRC ~2–5 s or byte-for-byte), `hub backup`, and `mcu ldrom-info` (gated read-only LDROM probe; reboots MCU briefly, no flash writes). For `scaler flash`, pass `--from-slot a|b` when rolling back from an 8 MiB dump, or `--no-backup` to skip the pre-flash backup and rely on A/B redundancy (still verifies the live bank-0 partition table and EDID).
 
-### Sample output
-
-Preview the confirmation cards and progress bars for all subsystems offline (zero USB/HID access) with `make preview` or `cargo run --example ui_preview -- [scaler|hub|mcu|all] [--interactive]`:
+<details>
+<summary>Example flash output (scaler, USB-C PD, and MCU)</summary>
 
 ```text
+$ systemd-inhibit --what=sleep:idle msiflash scaler flash FW.021.bin
+
 ╭─ Gated Operation · RTD2739 Scaler A/B Flash ──────────────────────────────────────────────────────────────────────╮
 │  Image        FW.021.bin  (56-bank update payload)                                                                │
 │  Payload ID   FW.021  ·  MPG272UX OLED  ·  SDC QMC265AA01-D01                                                     │
@@ -88,6 +89,8 @@ Preview the confirmation cards and progress bars for all subsystems offline (zer
 │  Backup       ./scaler_backup_20261225_094500Z.bin  (will auto-save verified active-slot 56-bank backup first)    │
 │  Runtime      ~19 min (~7.5 min active-slot backup + ~11–12 min flash) · use `systemd-inhibit --what=sleep:idle`  │
 ╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+  Type FLASH to confirm: FLASH
+  ▸ Target Slot B (banks 58..113, flag 0x01f304)  ·  saved SR fc/00/20
 
 ╭─ RTD2739 Scaler · A/B Update Complete ────────────────────────────╮
 │  Boot Switch   ✓ confirmed (next target: bank 2, flag 0x01e304)   │
@@ -97,6 +100,51 @@ Preview the confirmation cards and progress bars for all subsystems offline (zer
 │  Next Step     Reset OSD settings and AC power cycle the monitor  │
 ╰───────────────────────────────────────────────────────────────────╯
 ```
+
+```text
+$ msiflash hub flash pd_0721.bin
+
+╭─ Gated Operation · VL103R USB-C PD Flash ─────────────────────────────────────────────────────────╮
+│  Image        pd_0721.bin  (32 KiB PD slice @0x20000 from 256 KiB image)                          │
+│  Payload      10.151.7.33  ·  CRC 0x3211  ✓ valid                                                 │
+│  SHA-256      9a1c3f88d2e1b4076e95b7a0c12d84f019a2e8c7f3b5a60d1e2f3a4b5c6d7e8f                    │
+│  Target       0x20000..0x27FFF primary PD slot ONLY (VL817 hub & Copy B fallback untouched)       │
+│  Backup       ./vl103r_backup_20261225_094500Z.bin  (will auto-save verified 256 KiB dump first)  │
+│  Reload       Full AC power cycle required afterwards (no USB soft replug 0xF6)                   │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────╯
+  Type FLASH to confirm: FLASH
+
+╭─ VL103R · USB-C PD Flash Complete ──────────────────────────────────────────────────────────╮
+│  Primary PD    10.151.6.33  ->  10.151.7.33                                                 │
+│  CRC-16/USB    0x3211  ✓ verified byte-for-byte                                             │
+│  VL817 Hub     ✓ 0x00000..0x1FFFF unchanged (0 byte diffs)                                  │
+│  Fallback PD   ✓ 0x28000..0x2FFFF unchanged (10.151.6.33)                                   │
+│  Backup        ./vl103r_backup_20261225_094500Z.bin                                         │
+│  Next Step     Perform a full AC power cycle of the monitor so VL103R reloads from 0x20000  │
+╰─────────────────────────────────────────────────────────────────────────────────────────────╯
+```
+
+```text
+$ msiflash mcu flash MPG272URX_UART_ALED_M22_V6_1.bin
+
+╭─ Gated Operation · NUC1261SE4AE APROM Flash ────────────────────────────────────╮
+│  Image        MPG272URX_UART_ALED_M22_V6_1.bin  (53,248 bytes)                  │
+│  SHA-256      7c4e91f0a8b3d25e1094c6f8a2b1d0e9f7c6a5b4d3e2f1a0b9c8d7e6f5a4b3c2  │
+│  Sum16        0x0594                                                            │
+│  Mode         APROM-only (LDROM & CONFIG0/1 never modified)                     │
+│  Warning      One-way flash — LDROM cannot read back APROM                      │
+╰─────────────────────────────────────────────────────────────────────────────────╯
+  Type FLASH to confirm: FLASH
+
+╭─ NUC1261SE4AE · APROM Flash Complete ────────────────────╮
+│  APROM Version   V6.1 (0x61)                             │
+│  APROM Sum16     0x0594  ✓ device sum matched            │
+│  PDID            0x01205206  ✓ NUC1261SE4AE              │
+│  Scaler Bridge   ✓ 0x6E ACK                              │
+╰──────────────────────────────────────────────────────────╯
+```
+
+</details>
 
 ## Safety guarantees
 
