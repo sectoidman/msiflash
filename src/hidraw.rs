@@ -25,6 +25,9 @@ pub struct HidrawInfo {
     pub pid: u16,
     pub interface_number: Option<u8>,
     pub descriptor: Vec<u8>,
+    /// Canonical `/sys/bus/usb/devices/<bus-port>` path of the parent USB device,
+    /// used to pin a specific physical monitor across multi-monitor setups and reboots.
+    pub usb_syspath: Option<PathBuf>,
 }
 
 /// Walk a USB HID report descriptor (HID 1.11 §6.2.2) and check whether every
@@ -88,15 +91,37 @@ pub fn enumerate() -> Vec<HidrawInfo> {
             .ok()
             .and_then(|s| u8::from_str_radix(s.trim(), 16).ok());
         let descriptor = fs::read(dev.join("report_descriptor")).unwrap_or_default();
+        let usb_syspath = fs::canonicalize(dev.join("../..")).ok();
         out.push(HidrawInfo {
             node: PathBuf::from("/dev").join(&name),
             vid,
             pid,
             interface_number,
             descriptor,
+            usb_syspath,
         });
     }
+    out.sort_by(|a, b| a.node.cmp(&b.node));
     out
+}
+
+/// Return all hidraw nodes matching VID:PID, optional USB `bInterfaceNumber`,
+/// and required HID Report IDs.
+pub fn find_all(
+    vid: u16,
+    pid: u16,
+    iface: Option<u8>,
+    required_report_ids: &[u8],
+) -> Vec<HidrawInfo> {
+    enumerate()
+        .into_iter()
+        .filter(|d| {
+            d.vid == vid
+                && d.pid == pid
+                && iface.is_none_or(|n| d.interface_number == Some(n))
+                && descriptor_has_report_ids(&d.descriptor, required_report_ids)
+        })
+        .collect()
 }
 
 /// Find the hidraw node for VID:PID, optionally filtering by USB
@@ -107,14 +132,9 @@ pub fn find(
     iface: Option<u8>,
     required_report_ids: &[u8],
 ) -> io::Result<HidrawInfo> {
-    enumerate()
+    find_all(vid, pid, iface, required_report_ids)
         .into_iter()
-        .find(|d| {
-            d.vid == vid
-                && d.pid == pid
-                && iface.is_none_or(|n| d.interface_number == Some(n))
-                && descriptor_has_report_ids(&d.descriptor, required_report_ids)
-        })
+        .next()
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -127,18 +147,29 @@ pub fn find(
 
 /// Poll for a hidraw node to (re-)enumerate and open it, tolerating the
 /// transient `PermissionDenied`/`NotFound` window while systemd-udevd applies
-/// `TAG+="uaccess"` rules after a USB reset. Always drop the old `Hidraw`
-/// handle before calling this.
-pub fn wait_and_open(
+/// `TAG+="uaccess"` rules after a USB reset. When `usb_syspath` is `Some`,
+/// only re-opens the device at that exact physical USB port. Always drop the
+/// old `Hidraw` handle before calling this.
+pub fn wait_and_open_for(
     vid: u16,
     pid: u16,
     iface: Option<u8>,
     required_report_ids: &[u8],
+    usb_syspath: Option<&std::path::Path>,
     timeout: Duration,
 ) -> io::Result<Hidraw> {
     let start = Instant::now();
     loop {
-        let last_err = match find(vid, pid, iface, required_report_ids) {
+        let matched = find_all(vid, pid, iface, required_report_ids)
+            .into_iter()
+            .find(|d| usb_syspath.is_none_or(|p| d.usb_syspath.as_deref() == Some(p)))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no hidraw node for {vid:04x}:{pid:04x}"),
+                )
+            });
+        let last_err = match matched {
             Ok(info) => match Hidraw::open(&info) {
                 Ok(hid) => return Ok(hid),
                 Err(e)
@@ -163,6 +194,16 @@ pub fn wait_and_open(
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+pub fn wait_and_open(
+    vid: u16,
+    pid: u16,
+    iface: Option<u8>,
+    required_report_ids: &[u8],
+    timeout: Duration,
+) -> io::Result<Hidraw> {
+    wait_and_open_for(vid, pid, iface, required_report_ids, None, timeout)
 }
 
 pub struct Hidraw {

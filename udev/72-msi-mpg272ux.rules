@@ -1,4 +1,4 @@
-# MSI MPG 272UX OLED — msiflash unprivileged access rules
+# MSI MPG QD-OLED monitors (272URX / 322URX) — msiflash unprivileged access rules
 # Install: sudo cp 72-msi-mpg272ux.rules /etc/udev/rules.d/
 #          sudo udevadm control --reload-rules && sudo udevadm trigger
 #

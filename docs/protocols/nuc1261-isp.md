@@ -30,7 +30,7 @@ MCU (`1462:3FA4`)**. That single Cortex-M0 microcontroller provides:
   - Report ID `0x01`: MCU status/version queries, lighting/ALED control, and
     bootloader entry;
   - Report ID `0x05`: I²C-over-HID tunnel to the RTD2739 scaler (see
-    `docs/scaler/protocol.md`);
+    `docs/protocols/rtd2739-isp.md`);
   - Feature reports `0x11` (256 B), `0x72` (167 B), `0x30` (263 B).
 - USB Interface 1 (Mass Storage, class `08:06:50`): read-only virtual FAT12
   volume (`Autorun.inf`, `MSI Gaming Intelligence.url`, `Readme.txt`).

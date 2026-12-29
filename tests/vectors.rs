@@ -1,8 +1,16 @@
-//! Offline tests against every computable vector in docs/test-vectors.json,
-//! plus framing/format edge cases. No hardware required.
+//! Offline tests against every computable vector in docs/mpg272urx/test-vectors.json
+//! and docs/mpg322urx/test-vectors.json, plus framing/format & cross-model refusal
+//! edge cases. No hardware required.
 
-use msiflash::hub::{parse_hub_header, pd_info, spi_addr, validate_pd_image, BOARD_TAG, PD_SLOT_SIZE};
-use msiflash::mcu::{aprom_query, parse_b0, parse_b2, validate_aprom, aprom_sum16, ldrom_packet, packet_checksum, verify_response};
+use msiflash::hub::{
+    extract_idh_tag, parse_hub_header, pd_info, spi_addr, validate_pd_image,
+    validate_pd_image_for, BOARD_TAG, PD_SLOT_SIZE,
+};
+use msiflash::mcu::{
+    aprom_query, aprom_sum16, detect_aprom_profile, ldrom_packet, packet_checksum, parse_b0,
+    parse_b2, validate_aprom, validate_aprom_for, verify_response,
+};
+use msiflash::models::{match_by_edid, ModelId, MPG272URX, MPG322URX};
 use msiflash::scaler::*;
 use msiflash::util::{le16, parse_hex};
 use msiflash::hidraw::HidIo;
@@ -12,7 +20,11 @@ use std::io;
 use std::time::Duration;
 
 fn vectors() -> Value {
-    serde_json::from_str(include_str!("../docs/test-vectors.json")).unwrap()
+    serde_json::from_str(include_str!("../docs/mpg272urx/test-vectors.json")).unwrap()
+}
+
+fn vectors_322() -> Value {
+    serde_json::from_str(include_str!("../docs/mpg322urx/test-vectors.json")).unwrap()
 }
 
 fn hx(v: &Value, ptr: &str) -> Vec<u8> {
@@ -612,4 +624,84 @@ fn aprom_image_validation() {
 #[test]
 fn le16_helpers() {
     assert_eq!(le16(&[0x34, 0x12]), 0x1234);
+}
+
+// --- MPG 322URX vectors & cross-model refusal ----------------------------------
+
+#[test]
+fn mpg322urx_edid_and_scaler_vectors_and_cross_model_refusal() {
+    let v = vectors_322();
+    // EDID header vector
+    let edid_hdr = hx(&v, "/edid/header_16b_hex");
+    assert_eq!(edid_hdr.len(), 16);
+    assert_eq!(le16(&edid_hdr[8..10]), 0x6936);
+    assert_eq!(le16(&edid_hdr[10..12]), 0x4DD2);
+    assert_eq!(match_by_edid(le16(&edid_hdr[8..10]), le16(&edid_hdr[10..12])).map(|p| p.id), Some(ModelId::Mpg322urx));
+
+    // Scaler +0x00F800 identity headers: V011 (model_index=null) and V024 (model_index=0xAE)
+    let base = "/scaler_rtd2739/slot_identity_header_0xf800";
+    let raw_v011 = hx(&v, &format!("{base}/v011_raw_40b_hex"));
+    let raw_v024 = hx(&v, &format!("{base}/v024_raw_41b_hex"));
+
+    let mut img_v011 = vec![0xFFu8; 0x10000];
+    img_v011[0xF800..0xF800 + raw_v011.len()].copy_from_slice(&raw_v011);
+    let id_v011 = validate_scaler_image_for(&img_v011, &MPG322URX).unwrap();
+    assert_eq!(id_v011.fw_version, "011");
+    assert_eq!(id_v011.model, "MPG322UX OLED");
+    assert_eq!(id_v011.panel, "SDC QMC315AA01-D01");
+    assert_eq!(id_v011.model_index, None);
+    assert_eq!(detect_scaler_image_profile(&img_v011).unwrap().1.id, ModelId::Mpg322urx);
+
+    let mut img_v024 = vec![0xFFu8; 0x10000];
+    img_v024[0xF800..0xF800 + raw_v024.len()].copy_from_slice(&raw_v024);
+    let id_v024 = validate_scaler_image_for(&img_v024, &MPG322URX).unwrap();
+    assert_eq!(id_v024.fw_version, "024");
+    assert_eq!(id_v024.model_index, Some(0xAE));
+    assert_eq!(detect_scaler_image_profile(&img_v024).unwrap().1.id, ModelId::Mpg322urx);
+
+    // Cross-model refusal: 322URX images MUST fail against 272URX profile
+    assert!(validate_scaler_image_for(&img_v011, &MPG272URX).is_err());
+    assert!(validate_scaler_image_for(&img_v024, &MPG272URX).is_err());
+
+    // And 272URX image MUST fail against 322URX profile
+    let v272 = vectors();
+    let raw_272 = hx(&v272, "/scaler_rtd2739/slot_identity_header_0xf800/slot_b_raw_41b_hex");
+    let mut img_272 = vec![0xFFu8; 0x10000];
+    img_272[0xF800..0xF800 + raw_272.len()].copy_from_slice(&raw_272);
+    assert!(validate_scaler_image_for(&img_272, &MPG322URX).is_err());
+    assert_eq!(detect_scaler_image_profile(&img_272).unwrap().1.id, ModelId::Mpg272urx);
+
+    // Bank-0 table scanner finds a relocated table matching live CA
+    let mut bank0 = vec![0xFFu8; 0x10000];
+    let ra = hx(&v272, "/scaler_rtd2739/bank0_ab_partition_table/slot_a_raw_hex");
+    let rb = hx(&v272, "/scaler_rtd2739/bank0_ab_partition_table/slot_b_raw_hex");
+    bank0[0xB100..0xB100 + 20].copy_from_slice(&ra);
+    bank0[0xB114..0xB114 + 20].copy_from_slice(&rb);
+    let (off, sa, sb) = scan_bank0_table(&bank0, 58, 0x01F304).unwrap();
+    assert_eq!((off, sa.start_bank, sb.start_bank), (0xB100, 2, 58));
+}
+
+#[test]
+fn mpg322urx_mcu_and_hub_vectors_and_cross_model_refusal() {
+    let v = vectors_322();
+    // Shared VL103R PD tag vector
+    let pd_tag = v.pointer("/usb_c_hub_vl817_vl103r/pd_board_tag").unwrap().as_str().unwrap();
+    assert_eq!(pd_tag.as_bytes(), MPG322URX.hub_board_tag);
+    let pd = synthetic_pd_image();
+    assert!(validate_pd_image_for(&pd, MPG322URX.hub_board_tag).is_ok());
+    assert_eq!(extract_idh_tag(&pd).as_deref(), Some(pd_tag));
+
+    // MCU APROM V6.0 vector (model_index 0xAE, version 0x60)
+    let inde_hdr = hx(&v, "/mcu_nuc1261se4ae/aprom_v60_static/inde_header_12b_hex");
+    let mut img_322 = synthetic_aprom();
+    img_322[0xC0..0xC0 + inde_hdr.len()].copy_from_slice(&inde_hdr);
+    let meta = validate_aprom_for(&img_322, MPG322URX.model_index).unwrap();
+    assert_eq!((meta.model_index, meta.version), (0xAE, 0x60));
+    assert_eq!(detect_aprom_profile(&img_322).unwrap().1.id, ModelId::Mpg322urx);
+
+    // Cross-model refusal: 322URX MCU image rejected for 272URX, and 272URX rejected for 322URX
+    assert!(validate_aprom_for(&img_322, MPG272URX.model_index).is_err());
+    let img_272 = synthetic_aprom();
+    assert!(validate_aprom_for(&img_272, MPG322URX.model_index).is_err());
+    assert_eq!(detect_aprom_profile(&img_272).unwrap().1.id, ModelId::Mpg272urx);
 }

@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "model": "mpg322urx",
+  "purpose": "Clean-room static test vectors for MSI MPG 322URX QD-OLED (live hardware fields pending probe)",
+  "edid": {
+    "source": "Bank 55 (+0x370000) of official V011 and V024 scaler images (0 diffs)",
+    "header_16b_hex": "00 ff ff ff ff ff ff 00 36 69 d2 4d 01 01 01 01",
+    "mfg_id_le16": "0x6936",
+    "product_code_le16": "0x4DD2",
+    "monitor_name": "MPG322UX OLED"
+  },
+  "scaler_rtd2739": {
+    "payload_size_bytes": 3670016,
+    "payload_banks": 56,
+    "verified_packages": {
+      "v011": {
+        "sum16": "0x8803",
+        "sha256": "5120d93667c87c6f3917124af62d4216d48b964599a2a7db8e2dd2ef8dc44767",
+        "non_ff_bank_count": 31
+      },
+      "v024": {
+        "sum16": "0x1FDE",
+        "sha256": "d02b5abb341079d3e726a13e8b8ccf6cb2c39be46e1443c1d0e0a436ee9c1345",
+        "non_ff_bank_count": 32
+      }
+    },
+    "slot_identity_header_0xf800": {
+      "slot_relative_offset": "0x00F800",
+      "v011_raw_40b_hex": "30 31 31 ff 02 ff 4d 50 47 33 32 32 55 58 20 4f 4c 45 44 ff 53 44 43 20 51 4d 43 33 31 35 41 41 30 31 2d 44 30 31 ff ff",
+      "v011_decoded": {
+        "fw_version": "011",
+        "tag": "0x02",
+        "model": "MPG322UX OLED",
+        "panel": "SDC QMC315AA01-D01",
+        "model_index": null
+      },
+      "v024_raw_41b_hex": "30 32 34 ff 02 ff 4d 50 47 33 32 32 55 58 20 4f 4c 45 44 ff 53 44 43 20 51 4d 43 33 31 35 41 41 30 31 2d 44 30 31 ff ae ff",
+      "v024_decoded": {
+        "fw_version": "024",
+        "tag": "0x02",
+        "model": "MPG322UX OLED",
+        "panel": "SDC QMC315AA01-D01",
+        "model_index": "0xAE"
+      }
+    }
+  },
+  "usb_c_hub_vl817_vl103r": {
+    "note": "Bit-for-bit identical 256 KiB Share-SPI update image to mpg272urx",
+    "shared_256k_sha256": "d3b4276d3151081028311a38f225e58f2872c70767738eed7c57efbbb6ca119",
+    "hub_board_tag": "idh3538_C0______idc0097_ids1003_",
+    "pd_board_tag": "idh3552_A0______idc0097_ids0021_",
+    "pd_update_fwver_be32": "0x0A970721",
+    "pd_update_crc16_usb": "0x3211"
+  },
+  "mcu_nuc1261se4ae": {
+    "aprom_v60_static": {
+      "size_bytes": 63928,
+      "sum16": "0x4B08",
+      "sha256": "cf6e3c09d28af891775e8a3a8160865d81eab1efc820203aebe8c9c26d2cd152",
+      "initial_sp": "0x20001D80",
+      "reset_vector": "0x000000E1",
+      "inde_marker_offset": "0x00C0",
+      "inde_header_12b_hex": "49 6e 64 65 ae 00 00 00 60 00 00 00",
+      "model_index": "0xAE",
+      "aprom_ver": "0x60",
+      "usb_vid_pid": "1462:3FA4",
+      "usb_serial": "A02025091502",
+      "hid_report_descriptor_offset": "0x8590",
+      "hid_report_descriptor_len": 150,
+      "hid_report_descriptor_identical_to_mpg272urx_v61": true
+    }
+  }
+}

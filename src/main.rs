@@ -2,34 +2,51 @@
 //! explicit operator confirmation plus the subsystem's spec preconditions.
 
 use clap::{Parser, Subcommand};
-use msiflash::{hub, mcu, scaler_ops, scaler_ops::SlotChoice, ui, util::Result};
+use msiflash::{
+    hub, mcu,
+    models::ModelId,
+    scaler_ops::{self, SlotChoice},
+    ui,
+    util::Result,
+};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(
     name = "msiflash",
-    about = "Firmware tool for the MSI MPG 272UX OLED monitor",
+    about = "Firmware tool for MSI MPG QD-OLED monitors (MPG 272URX; MPG 322URX EXPERIMENTAL)",
+    long_about = "Firmware backup, inspection, validation, and gated flashing for MSI MPG QD-OLED\n\
+        monitors.\n\n\
+        Supported models (auto-detected on USB; prompts if multiple are connected):\n  \
+        - mpg272urx: MSI MPG 272URX QD-OLED (live-verified on hardware)\n  \
+        - mpg322urx: MSI MPG 322URX QD-OLED [EXPERIMENTAL]\n    \
+          WARNING: MPG 322URX support is EXPERIMENTAL and unverified on live hardware.\n    \
+          Flash/write operations on MPG 322URX are enabled at your own risk; cross-model\n    \
+          images are still refused.",
     version
 )]
 struct Cli {
+    /// Monitor model (default: auto-detect connected monitor; prompt if multiple are attached)
+    #[arg(long, global = true, value_enum)]
+    model: Option<ModelId>,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// RTD2739 scaler (8 MiB GD25Q64C, dual-slot A/B)
+    /// RTD2739 scaler (8 MiB GD25Q64C, dual-slot A/B; MPG 322URX EXPERIMENTAL)
     Scaler {
         #[command(subcommand)]
         cmd: ScalerCmd,
     },
-    /// VL817 + VL103R USB-C hub & PD (256 KiB Share-SPI; flashes USB-C PD firmware only)
+    /// VL817 + VL103R USB-C hub & PD (256 KiB Share-SPI; PD only; MPG 322URX EXPERIMENTAL)
     Hub {
         #[command(subcommand)]
         cmd: HubCmd,
     },
-    /// NUC1261SE4AE control/ALED/UART MCU (APROM-only updates)
+    /// NUC1261SE4AE control/ALED/UART MCU (APROM-only; MPG 322URX EXPERIMENTAL)
     Mcu {
         #[command(subcommand)]
         cmd: McuCmd,
@@ -215,7 +232,7 @@ enum McuCmd {
     },
     /// Offline validation of a NUC1261 APROM image (size, vectors, model marker & USB descriptor)
     CheckImage {
-        /// APROM image (<= 129,024 bytes, model index 0xAF, 1462:3FA4 descriptor)
+        /// APROM image (<= 129,024 bytes, model index 0xAF/0xAE, 1462:3FA4 descriptor)
         image: PathBuf,
     },
     /// Gated APROM-only update (LDROM/CONFIG never touched; auto-recovers 0416:3F00; one-way)
@@ -228,7 +245,7 @@ enum McuCmd {
             Archive a known-good APROM binary before upgrading."
     )]
     Flash {
-        /// APROM image (<= 129,024 bytes, model index 0xAF, 1462:3FA4 descriptor)
+        /// APROM image (<= 129,024 bytes, model index 0xAF/0xAE, 1462:3FA4 descriptor)
         image: PathBuf,
         /// Non-interactive confirmation (otherwise type FLASH at the prompt)
         #[arg(long)]
@@ -238,31 +255,36 @@ enum McuCmd {
 
 fn run() -> Result<()> {
     let cli = Cli::parse();
+    let model = cli.model;
     match cli.cmd {
         Cmd::Scaler { cmd } => match cmd {
-            ScalerCmd::Backup { out, full } => scaler_ops::backup(out.as_deref(), full),
-            ScalerCmd::Info { isp } => scaler_ops::info(isp),
-            ScalerCmd::CheckImage { image } => scaler_ops::check_image(&image),
-            ScalerCmd::Verify { image, full, slot } => scaler_ops::verify(&image, full, slot),
+            ScalerCmd::Backup { out, full } => scaler_ops::backup(out.as_deref(), full, model),
+            ScalerCmd::Info { isp } => scaler_ops::info(isp, model),
+            ScalerCmd::CheckImage { image } => scaler_ops::check_image(&image, model),
+            ScalerCmd::Verify { image, full, slot } => {
+                scaler_ops::verify(&image, full, slot, model)
+            }
             ScalerCmd::Flash {
                 image,
                 backup,
                 no_backup,
                 from_slot,
                 yes,
-            } => scaler_ops::flash(&image, backup.as_deref(), no_backup, from_slot, yes),
+            } => scaler_ops::flash(&image, backup.as_deref(), no_backup, from_slot, model, yes),
         },
         Cmd::Hub { cmd } => match cmd {
-            HubCmd::Backup { out } => hub::backup(out.as_deref()),
-            HubCmd::Info => hub::info(),
-            HubCmd::CheckImage { image } => hub::check_image(&image),
-            HubCmd::Flash { image, backup, yes } => hub::flash_pd(&image, backup.as_deref(), yes),
+            HubCmd::Backup { out } => hub::backup(out.as_deref(), model),
+            HubCmd::Info => hub::info(model),
+            HubCmd::CheckImage { image } => hub::check_image(&image, model),
+            HubCmd::Flash { image, backup, yes } => {
+                hub::flash_pd(&image, backup.as_deref(), model, yes)
+            }
         },
         Cmd::Mcu { cmd } => match cmd {
-            McuCmd::Info => mcu::info(),
-            McuCmd::LdromInfo { yes } => mcu::ldrom_info(yes),
-            McuCmd::CheckImage { image } => mcu::check_image(&image),
-            McuCmd::Flash { image, yes } => mcu::flash(&image, yes),
+            McuCmd::Info => mcu::info(model),
+            McuCmd::LdromInfo { yes } => mcu::ldrom_info(model, yes),
+            McuCmd::CheckImage { image } => mcu::check_image(&image, model),
+            McuCmd::Flash { image, yes } => mcu::flash(&image, model, yes),
         },
     }
 }

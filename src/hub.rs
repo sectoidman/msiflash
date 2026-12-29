@@ -1,5 +1,5 @@
 //! VL817 + VL103R Share-SPI backup, inspection, and gated VL103R PD flashing
-//! (docs/usb-c-hub/protocol.md).
+//! (docs/protocols/vli-vl817-vl103r.md).
 //!
 //! VL817 hub regions (0x00000..0x1FFFF), Copy B fallback (0x28000..0x2FFFF),
 //! unused flash (0x30000..0x3FFFF), chip erase (0xC7), and hub soft replug
@@ -7,6 +7,7 @@
 //! primary slot (0x20000..0x27FFF) is ever writable.
 
 use crate::hidraw;
+use crate::models::{self, DetectedMonitor, ModelId, ModelProfile};
 use crate::ui;
 use crate::util::{self, be16, err, le16, Result, Sidecar};
 use crc::{Algorithm, Crc, CRC_16_USB};
@@ -114,8 +115,21 @@ pub struct PdInfo {
     pub tag_found: bool,
 }
 
-/// VL103R 32 KiB PD slot inspection (§4.2).
-pub fn pd_info(slot: &[u8]) -> io::Result<PdInfo> {
+/// Extract the actual 32-byte `idh...` board identity tag from a VL103R PD slot
+/// (for diagnostic display in `hub info` when a new monitor model differs).
+pub fn extract_idh_tag(slot: &[u8]) -> Option<String> {
+    for pos in util::find_all(slot, b"idh") {
+        let end = (pos + 32).min(slot.len());
+        let cand = &slot[pos..end];
+        if cand.len() >= 16 && cand.iter().all(|&b| b.is_ascii_graphic()) {
+            return std::str::from_utf8(cand).ok().map(str::to_string);
+        }
+    }
+    None
+}
+
+/// VL103R 32 KiB PD slot inspection against an explicit board identity tag.
+pub fn pd_info_for(slot: &[u8], board_tag: &[u8]) -> io::Result<PdInfo> {
     if slot.len() != PD_SLOT_SIZE {
         return Err(err("PD slot must be exactly 32 KiB"));
     }
@@ -128,14 +142,18 @@ pub fn pd_info(slot: &[u8]) -> io::Result<PdInfo> {
         crc_stored: stored,
         crc_calc: calc,
         crc_ok: calc == stored,
-        tag_found: !util::find_all(slot, BOARD_TAG).is_empty(),
+        tag_found: !util::find_all(slot, board_tag).is_empty(),
     })
 }
 
-/// Validate a candidate 32 KiB VL103R update image (§5.3 step 3). Used by
-/// `hub check-image` so operators can pre-validate images for fwupd.
-pub fn validate_pd_image(img: &[u8]) -> io::Result<PdInfo> {
-    let info = pd_info(img)?;
+/// VL103R 32 KiB PD slot inspection (§4.2).
+pub fn pd_info(slot: &[u8]) -> io::Result<PdInfo> {
+    pd_info_for(slot, BOARD_TAG)
+}
+
+/// Validate a candidate 32 KiB VL103R update image against an explicit board tag.
+pub fn validate_pd_image_for(img: &[u8], board_tag: &[u8]) -> io::Result<PdInfo> {
+    let info = pd_info_for(img, board_tag)?;
     if info.vid != 0x2109 || info.pid != 0x0103 {
         return Err(err(format!("PD image VID:PID {:04x}:{:04x} != 2109:0103", info.vid, info.pid)));
     }
@@ -155,24 +173,27 @@ pub fn validate_pd_image(img: &[u8]) -> io::Result<PdInfo> {
     Ok(info)
 }
 
-/// Load a validated 32 KiB VL103R PD payload from either a standalone 32 KiB
-/// PD slot image or a 256 KiB Share-SPI image (extracting only primary
-/// `0x20000..0x28000` after verifying full dump structure and both PD slots).
-pub fn load_pd_payload(raw: &[u8]) -> io::Result<(Vec<u8>, PdInfo, String)> {
+/// Validate a candidate 32 KiB VL103R update image (§5.3 step 3).
+pub fn validate_pd_image(img: &[u8]) -> io::Result<PdInfo> {
+    validate_pd_image_for(img, BOARD_TAG)
+}
+
+/// Load a validated 32 KiB VL103R PD payload against an explicit board tag.
+pub fn load_pd_payload_for(raw: &[u8], board_tag: &[u8]) -> io::Result<(Vec<u8>, PdInfo, String)> {
     match raw.len() {
         PD_SLOT_SIZE => {
-            let info = validate_pd_image(raw)?;
+            let info = validate_pd_image_for(raw, board_tag)?;
             Ok((raw.to_vec(), info, "32 KiB VL103R PD image".into()))
         }
         n if n == FLASH_SIZE as usize => {
-            let checks = validate_dump(raw)?;
+            let checks = validate_dump_for(raw, board_tag)?;
             if !dump_validated(&checks) {
                 return Err(err("256 KiB combined image failed Share-SPI structural/CRC validation"));
             }
             let primary = &raw[PD_PRIMARY as usize..PD_PRIMARY as usize + PD_SLOT_SIZE];
             let fallback = &raw[PD_FALLBACK as usize..PD_FALLBACK as usize + PD_SLOT_SIZE];
-            let info = validate_pd_image(primary)?;
-            let fb_info = validate_pd_image(fallback)?;
+            let info = validate_pd_image_for(primary, board_tag)?;
+            let fb_info = validate_pd_image_for(fallback, board_tag)?;
             let src = if primary == fallback {
                 "32 KiB PD slice @0x20000 from 256 KiB image (VL817 hub ignored)".into()
             } else {
@@ -189,6 +210,11 @@ pub fn load_pd_payload(raw: &[u8]) -> io::Result<(Vec<u8>, PdInfo, String)> {
     }
 }
 
+/// Load a validated 32 KiB VL103R PD payload (default board tag).
+pub fn load_pd_payload(raw: &[u8]) -> io::Result<(Vec<u8>, PdInfo, String)> {
+    load_pd_payload_for(raw, BOARD_TAG)
+}
+
 /// VL817 BCD version from the full flash image (§4.1).
 pub fn hub_bcd_version(image: &[u8], strapping1: u8) -> io::Result<u16> {
     if image.len() < 0x8002 {
@@ -202,8 +228,8 @@ pub fn hub_bcd_version(image: &[u8], strapping1: u8) -> io::Result<u16> {
     Ok(le16(&image[at..at + 2]) | (((strapping1 >> 4) & 0x07) as u16))
 }
 
-/// Structural validation of a complete 256 KiB dump (§3, §5.3 preconditions).
-pub fn validate_dump(d: &[u8]) -> io::Result<serde_json::Value> {
+/// Structural validation of a complete 256 KiB dump against an explicit board tag.
+pub fn validate_dump_for(d: &[u8], board_tag: &[u8]) -> io::Result<serde_json::Value> {
     if d.len() != FLASH_SIZE as usize {
         return Err(err("dump must be exactly 256 KiB"));
     }
@@ -219,8 +245,8 @@ pub fn validate_dump(d: &[u8]) -> io::Result<serde_json::Value> {
         return Err(err("hub firmware pointers outside flash"));
     }
     let copies_identical = d[a..a + sz] == d[b..b + sz];
-    let pd_a = pd_info(&d[PD_PRIMARY as usize..PD_PRIMARY as usize + PD_SLOT_SIZE])?;
-    let pd_b = pd_info(&d[PD_FALLBACK as usize..PD_FALLBACK as usize + PD_SLOT_SIZE])?;
+    let pd_a = pd_info_for(&d[PD_PRIMARY as usize..PD_PRIMARY as usize + PD_SLOT_SIZE], board_tag)?;
+    let pd_b = pd_info_for(&d[PD_FALLBACK as usize..PD_FALLBACK as usize + PD_SLOT_SIZE], board_tag)?;
     let bcd = hub_bcd_version(d, hd1.strapping1).ok();
     Ok(serde_json::json!({
         "hd1_crc_ok": hd1.crc_ok,
@@ -235,6 +261,10 @@ pub fn validate_dump(d: &[u8]) -> io::Result<serde_json::Value> {
         "pd_fallback_crc_ok": pd_b.crc_ok,
         "unused_region_all_ff": d[0x30000..].iter().all(|&x| x == 0xFF),
     }))
+}
+
+pub fn validate_dump(d: &[u8]) -> io::Result<serde_json::Value> {
+    validate_dump_for(d, BOARD_TAG)
 }
 
 pub fn dump_validated(checks: &serde_json::Value) -> bool {
@@ -294,24 +324,37 @@ fn usb_devices_in(root: &Path) -> Vec<UsbDev> {
     out
 }
 
-/// The monitor's 1462:3FA4 must sit downstream of the VL817 USB2 hub
-/// (2109:2817) Port 4, and the USB3 companion (2109:0817) is resolved via the
-/// Linux kernel sysfs peer symlink `<hub2>/port/peer/device` (because xHCI
-/// USB2 and USB3 root hubs commonly assign different root port numbers).
-/// Generic VIA VID:PIDs are shared by unrelated hubs — refuse without this
-/// topology (spec §1 rule 3, §2, HANDOFF §3).
-fn verify_topology_in(root: &Path) -> Result<UsbDev> {
+/// The selected monitor's 1462:3FA4 must sit downstream of a VL817 USB2 hub
+/// (2109:2817), and the USB3 companion (2109:0817) is resolved via the Linux
+/// kernel sysfs peer symlink `<hub2>/port/peer/device`. When `mon_usb_syspath`
+/// is supplied (multi-monitor setups), only that exact 1462:3FA4 is traced.
+/// When `required_port` is `Some("4")` (live-confirmed on mpg272urx), enforces
+/// Port 4; when `None` (experimental models), accepts any direct downstream port.
+fn verify_topology_in(
+    root: &Path,
+    mon_usb_syspath: Option<&Path>,
+    required_port: Option<&str>,
+) -> Result<(UsbDev, String)> {
     let devs = usb_devices_in(root);
+    let want_canon = mon_usb_syspath.and_then(|p| fs::canonicalize(p).ok());
     let mon = devs
         .iter()
-        .find(|d| d.vid == 0x1462 && d.pid == 0x3FA4)
+        .find(|d| {
+            d.vid == 0x1462
+                && d.pid == 0x3FA4
+                && want_canon
+                    .as_ref()
+                    .is_none_or(|w| fs::canonicalize(&d.syspath).ok().as_ref() == Some(w))
+        })
         .ok_or_else(|| err("monitor 1462:3fa4 not found on USB"))?;
     let (parent_dp, port) = mon
         .devpath
         .rsplit_once('.')
         .ok_or_else(|| err("monitor is not behind a hub — unexpected topology"))?;
-    if port != "4" {
-        return Err(err(format!("monitor is on hub port {port}, expected Port 4")).into());
+    if let Some(req) = required_port {
+        if port != req {
+            return Err(err(format!("monitor is on hub port {port}, expected Port {req}")).into());
+        }
     }
     let hub2 = devs
         .iter()
@@ -341,15 +384,19 @@ fn verify_topology_in(root: &Path) -> Result<UsbDev> {
         d.vid == 0x2109
             && d.pid == 0x8817
             && d.busnum == hub2.busnum
-            && d.devpath == format!("{parent_dp}.5")
+            && d.devpath.starts_with(&format!("{parent_dp}."))
     }) {
-        ui::warn("billboard 2109:8817 not found at Port 5 (topology partially confirmed)");
+        ui::warn("billboard 2109:8817 not found on companion hub (topology partially confirmed)");
     }
-    Ok(hub3)
+    Ok((hub3, port.to_string()))
 }
 
-fn verify_topology() -> Result<UsbDev> {
-    verify_topology_in(Path::new("/sys/bus/usb/devices"))
+fn verify_topology_for(mon: &DetectedMonitor) -> Result<(UsbDev, String)> {
+    verify_topology_in(
+        Path::new("/sys/bus/usb/devices"),
+        mon.hidraw.usb_syspath.as_deref(),
+        mon.profile.hub_monitor_port,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -408,15 +455,15 @@ pub struct Hub<T: HubIo = nusb::Device> {
 }
 
 impl Hub<nusb::Device> {
-    pub fn open() -> Result<Hub<nusb::Device>> {
-        let target = verify_topology()?;
+    pub fn open_for(mon: &DetectedMonitor) -> Result<(Hub<nusb::Device>, String)> {
+        let (target, port) = verify_topology_for(mon)?;
         let di: DeviceInfo = nusb::list_devices()
             .wait()?
             .find(|d| d.busnum() == target.busnum && d.device_address() == target.devnum)
             .ok_or_else(|| err("VL817 USB3 device disappeared"))?;
         let hub = Hub { io: di.open().wait()? };
         hub.verify_chip_id()?;
-        Ok(hub)
+        Ok((hub, port))
     }
 }
 
@@ -576,7 +623,12 @@ fn fmt_quad(v: u32) -> String {
     )
 }
 
-fn backup_with_hub<T: HubIo>(hub: &Hub<T>, out: &Path) -> Result<(Vec<u8>, Sidecar)> {
+fn backup_with_hub<T: HubIo>(
+    hub: &Hub<T>,
+    profile: &ModelProfile,
+    port: &str,
+    out: &Path,
+) -> Result<(Vec<u8>, Sidecar)> {
     let sidecar_path = util::append_ext(out, ".json");
     for p in [out, &sidecar_path] {
         if p.exists() {
@@ -594,7 +646,9 @@ fn backup_with_hub<T: HubIo>(hub: &Hub<T>, out: &Path) -> Result<(Vec<u8>, Sidec
     }
     sp.finish();
     let dump = hub.read_full()?;
-    let mut checks = validate_dump(&dump)?;
+    let mut checks = validate_dump_for(&dump, profile.hub_board_tag)?;
+    checks["model"] = serde_json::json!(profile.slug);
+    checks["monitor_hub_port"] = serde_json::json!(port);
     checks["chip_id"] = serde_json::json!([0x38, 0x35]);
     checks["jedec"] = serde_json::json!(util::hex(&jedec));
     checks["rdsr"] = serde_json::json!(rdsr);
@@ -610,6 +664,7 @@ fn backup_with_hub<T: HubIo>(hub: &Hub<T>, out: &Path) -> Result<(Vec<u8>, Sidec
     ui::card(
         "VL817 + VL103R · Share-SPI Backup",
         &[
+            ("Model", models::format_model_label(profile)),
             ("Output", ui::bold(out.display())),
             ("Sidecar", sidecar_path.display().to_string()),
             ("Size", format!("{} bytes (256 KiB)", ui::commas(dump.len()))),
@@ -625,7 +680,7 @@ fn backup_with_hub<T: HubIo>(hub: &Hub<T>, out: &Path) -> Result<(Vec<u8>, Sidec
     }
 }
 
-pub fn backup(out: Option<&Path>) -> Result<()> {
+pub fn backup(out: Option<&Path>, model_opt: Option<ModelId>) -> Result<()> {
     let out = out.map(Path::to_path_buf).unwrap_or_else(default_backup_path);
     let sidecar_path = util::append_ext(&out, ".json");
     for p in [&out, &sidecar_path] {
@@ -634,17 +689,19 @@ pub fn backup(out: Option<&Path>) -> Result<()> {
         }
     }
     let _lock = hidraw::session_lock()?;
+    let mon = models::select_monitor(model_opt)?;
     let sp = ui::spinner("Verifying VL817 USB topology…");
-    let hub = Hub::open()?;
+    let (hub, port) = Hub::open_for(&mon)?;
     sp.finish();
-    backup_with_hub(&hub, &out)?;
+    backup_with_hub(&hub, mon.profile, &port, &out)?;
     Ok(())
 }
 
-pub fn info() -> Result<()> {
+pub fn info(model_opt: Option<ModelId>) -> Result<()> {
     let _lock = hidraw::session_lock()?;
+    let mon = models::select_monitor(model_opt)?;
     let sp = ui::spinner("Reading VL817 registers, headers & VL103R PD slots…");
-    let hub = Hub::open()?;
+    let (hub, port) = Hub::open_for(&mon)?;
     let id_e = hub.reg_read(0xF88E)?;
     let id_f = hub.reg_read(0xF88F)?;
     let rdsr = hub.rdsr()?;
@@ -657,12 +714,16 @@ pub fn info() -> Result<()> {
         for off in (0..PD_SLOT_SIZE as u32).step_by(64) {
             slot.extend_from_slice(&hub.spi_read(base + off, 64)?);
         }
-        pd_slots.push((name, base, pd_info(&slot)?));
+        let info = pd_info_for(&slot, mon.profile.hub_board_tag)?;
+        let actual_tag = extract_idh_tag(&slot);
+        pd_slots.push((name, base, info, actual_tag));
     }
     sp.finish();
 
     let crc_badge = |ok: bool| if ok { ui::badge_ok("CRC") } else { ui::badge_err("CRC") };
     let mut rows = vec![
+        ("Model", models::format_model_label(mon.profile)),
+        ("Topology", format!("1462:3fa4 on 2109:2817 Port {port}  ·  VL817 USB3 peer OK")),
         ("Chip ID", format!("0xF88E={id_e:#04x}  0xF88F={id_f:#04x}  {}", ui::dim("(VL817)"))),
         ("SPI Flash", format!("JEDEC {}  {}  RDSR={rdsr:#04x}", ui::hex_spaced(&jedec), ui::dim("(GD25Q20C)"))),
         (
@@ -680,8 +741,14 @@ pub fn info() -> Result<()> {
             ),
         ),
     ];
-    for (name, base, p) in pd_slots {
-        let tag = if p.tag_found { ui::badge_ok("tag") } else { ui::badge_err("tag") };
+    for (name, base, p, actual_tag) in pd_slots {
+        let tag = if p.tag_found {
+            ui::badge_ok("tag")
+        } else if let Some(t) = actual_tag {
+            ui::badge_warn(&format!("tag={t}"))
+        } else {
+            ui::badge_err("tag")
+        };
         rows.push((
             name,
             format!(
@@ -697,13 +764,27 @@ pub fn info() -> Result<()> {
     Ok(())
 }
 
-pub fn check_image(path: &Path) -> Result<()> {
+pub fn check_image(path: &Path, model_opt: Option<ModelId>) -> Result<()> {
     let raw = fs::read(path)?;
-    let (payload, p, src) = load_pd_payload(&raw)?;
+    let (board_tag, model_row) = match model_opt {
+        Some(id) => {
+            let p = models::profile(id);
+            (p.hub_board_tag, models::format_model_label(p))
+        }
+        None => (
+            BOARD_TAG,
+            format!(
+                "MSI MPG 272URX QD-OLED  /  MSI MPG 322URX QD-OLED {}",
+                ui::badge_warn("EXPERIMENTAL")
+            ),
+        ),
+    };
+    let (payload, p, src) = load_pd_payload_for(&raw, board_tag)?;
     ui::card(
         "VL103R · PD Image Validation",
         &[
             ("File", ui::bold(path.display())),
+            ("Target Model", model_row),
             ("Source", src),
             ("Payload", format!("{} bytes (32 KiB)", ui::commas(payload.len()))),
             ("Version", ui::accent(fmt_quad(p.fwver))),
@@ -811,7 +892,7 @@ fn default_backup_path() -> PathBuf {
     util::default_backup_path("vl103r_backup", &[".json"])
 }
 
-fn verify_existing_backup(backup_path: &Path) -> Result<()> {
+fn verify_existing_backup(backup_path: &Path, profile: &ModelProfile) -> Result<()> {
     let backup = fs::read(backup_path)?;
     if backup.len() != FLASH_SIZE as usize {
         return Err(err("backup must be a 256 KiB Share-SPI dump").into());
@@ -826,42 +907,65 @@ fn verify_existing_backup(backup_path: &Path) -> Result<()> {
     if !sidecar.validated || sidecar.sha256 != util::sha256_hex(&backup) {
         return Err(err("backup sidecar is not validated or SHA-256 does not match").into());
     }
-    if !dump_validated(&validate_dump(&backup)?) {
+    if let Some(m) = sidecar.checks.get("model").and_then(|v| v.as_str()) {
+        if m != profile.slug {
+            return Err(err(format!(
+                "backup sidecar is for model {m}, not connected model {}",
+                profile.slug
+            ))
+            .into());
+        }
+    }
+    if !dump_validated(&validate_dump_for(&backup, profile.hub_board_tag)?) {
         return Err(err("backup dump failed structural/CRC validation").into());
     }
     Ok(())
 }
 
-pub fn flash_pd(image_path: &Path, backup_opt: Option<&Path>, yes: bool) -> Result<()> {
-    // Offline gate 1: validated 32 KiB PD payload (standalone or 256 KiB image).
+pub fn flash_pd(
+    image_path: &Path,
+    backup_opt: Option<&Path>,
+    model_opt: Option<ModelId>,
+    yes: bool,
+) -> Result<()> {
+    // Offline gate 1: validate 32 KiB PD payload before touching USB.
     let raw = fs::read(image_path)?;
-    let (payload, meta, src) = load_pd_payload(&raw)?;
+    let pre_tag = model_opt
+        .map(|id| models::profile(id).hub_board_tag)
+        .unwrap_or(BOARD_TAG);
+    let (payload, meta, src) = load_pd_payload_for(&raw, pre_tag)?;
     let payload_sha = util::sha256_hex(&payload);
 
-    // Offline gate 2: reuse existing verified backup, or plan a fresh auto-backup.
+    // Offline gate 2: check --backup overwrite refusal before locking/probing USB.
+    if let Some(p) = backup_opt {
+        if !p.exists() && util::append_ext(p, ".json").exists() {
+            return Err(err(format!(
+                "refusing to overwrite existing sidecar {}",
+                util::append_ext(p, ".json").display()
+            ))
+            .into());
+        }
+    }
+
+    let _lock = hidraw::session_lock()?;
+    let mon = models::select_monitor(model_opt)?;
+    // Re-check payload tag against the detected monitor's profile.
+    validate_pd_image_for(&payload, mon.profile.hub_board_tag)?;
+
     let (backup_path, take_backup, backup_row) = match backup_opt {
         Some(p) if p.exists() => {
-            verify_existing_backup(p)?;
+            verify_existing_backup(p, mon.profile)?;
             (
                 p.to_path_buf(),
                 false,
                 format!("{}  {}", p.display(), ui::badge_ok("existing verified")),
             )
         }
-        Some(p) => {
-            if util::append_ext(p, ".json").exists() {
-                return Err(err(format!(
-                    "refusing to overwrite existing sidecar {}",
-                    util::append_ext(p, ".json").display()
-                ))
-                .into());
-            }
-            (
-                p.to_path_buf(),
-                true,
-                format!("{}  (will save verified 256 KiB dump first)", p.display()),
-            )
-        }
+        Some(p) => (
+            p.to_path_buf(),
+            true,
+            format!("{}  (will save verified 256 KiB dump first)", p.display()),
+        ),
         None => {
             let p = default_backup_path();
             (
@@ -872,26 +976,33 @@ pub fn flash_pd(image_path: &Path, backup_opt: Option<&Path>, yes: bool) -> Resu
         }
     };
 
+    let mut confirm_rows = vec![
+        ("Model", models::format_model_label(mon.profile)),
+        ("Image", format!("{}  ({})", ui::bold(image_path.display()), src)),
+        ("Payload", format!("{}  ·  CRC {:#06x}  {}", ui::accent(fmt_quad(meta.fwver)), meta.crc_calc, ui::badge_ok("valid"))),
+        ("SHA-256", payload_sha),
+        ("Target", "0x20000..0x27FFF primary PD slot ONLY (VL817 hub & Copy B fallback untouched)".into()),
+        ("Backup", backup_row),
+        ("Reload", "Full AC power cycle required afterwards (no USB soft replug 0xF6)".into()),
+    ];
+    if mon.profile.experimental {
+        confirm_rows.push((
+            "Warning",
+            ui::badge_warn("EXPERIMENTAL model — unverified on live hardware; proceed at your own risk"),
+        ));
+    }
     ui::confirm_card(
         yes,
         "FLASH",
         "Gated Operation · VL103R USB-C PD Flash",
-        &[
-            ("Image", format!("{}  ({})", ui::bold(image_path.display()), src)),
-            ("Payload", format!("{}  ·  CRC {:#06x}  {}", ui::accent(fmt_quad(meta.fwver)), meta.crc_calc, ui::badge_ok("valid"))),
-            ("SHA-256", payload_sha),
-            ("Target", "0x20000..0x27FFF primary PD slot ONLY (VL817 hub & Copy B fallback untouched)".into()),
-            ("Backup", backup_row),
-            ("Reload", "Full AC power cycle required afterwards (no USB soft replug 0xF6)".into()),
-        ],
+        &confirm_rows,
     )?;
 
-    let _lock = hidraw::session_lock()?;
     let sp_open = ui::spinner("Verifying VL817 USB topology & chip ID…");
-    let hub = Hub::open()?;
+    let (hub, port) = Hub::open_for(&mon)?;
     sp_open.finish();
     if take_backup {
-        backup_with_hub(&hub, &backup_path)?;
+        backup_with_hub(&hub, mon.profile, &port, &backup_path)?;
     }
     let out = match flash_pd_session(&hub, &payload, &PdWriteAuth(())) {
         Ok(v) => v,
@@ -913,6 +1024,7 @@ pub fn flash_pd(image_path: &Path, backup_opt: Option<&Path>, yes: bool) -> Resu
     ui::card(
         "VL103R · USB-C PD Flash Complete",
         &[
+            ("Model", models::format_model_label(mon.profile)),
             ("Primary PD", format!("{prev}  ->  {}", ui::accent(fmt_quad(out.new_primary.fwver)))),
             ("CRC-16/USB", format!("{:#06x}  {}", out.new_primary.crc_calc, ui::badge_ok("verified byte-for-byte"))),
             ("VL817 Hub", ui::badge_ok("0x00000..0x1FFFF unchanged (0 byte diffs)")),
@@ -955,12 +1067,21 @@ mod tests {
         fs::create_dir_all(hub2.join("port/peer")).unwrap();
         symlink(&hub3, hub2.join("port/peer/device")).unwrap();
 
-        let got = verify_topology_in(&tmp).unwrap();
-        assert_eq!((got.busnum, got.devnum, got.devpath.as_str()), (2, 38, "9.1"));
+        let (got, port) = verify_topology_in(&tmp, None, Some("4")).unwrap();
+        assert_eq!((got.busnum, got.devnum, got.devpath.as_str(), port.as_str()), (2, 38, "9.1", "4"));
+        // Also test pinning a specific 1462:3FA4 sysfs path with relaxed port (experimental model)
+        let mon2 = mk_usb(&tmp, "1-3.1.2", "1462", "3fa4", 1, 55, "3.1.2");
+        let hub2b = mk_usb(&tmp, "1-3.1", "2109", "2817", 1, 50, "3.1");
+        let hub3b = mk_usb(&tmp, "2-4.1", "2109", "0817", 2, 51, "4.1");
+        fs::create_dir_all(hub2b.join("port/peer")).unwrap();
+        symlink(&hub3b, hub2b.join("port/peer/device")).unwrap();
+        assert!(verify_topology_in(&tmp, Some(&mon2), Some("4")).is_err());
+        let (got2, port2) = verify_topology_in(&tmp, Some(&mon2), None).unwrap();
+        assert_eq!((got2.busnum, got2.devnum, port2.as_str()), (2, 51, "2"));
 
         // Removing the peer symlink must refuse rather than fall back to unrelated hub
         fs::remove_file(hub2.join("port/peer/device")).unwrap();
-        assert!(verify_topology_in(&tmp).is_err());
+        assert!(verify_topology_in(&tmp, None, Some("4")).is_err());
         let _ = fs::remove_dir_all(&tmp);
     }
 

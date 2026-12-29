@@ -1,9 +1,9 @@
 [package]
 name = "msiflash"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 authors = ["Joseph Woodruff <sectoidman@a7m2.me>"]
-description = "Linux firmware tool for the MSI MPG 272UX OLED (RTD2739 scaler, VL817/VL103R Share-SPI, NUC1261 MCU)"
+description = "Linux firmware tool for MSI MPG QD-OLED monitors (MPG 272URX; MPG 322URX EXPERIMENTAL)"
 license = "GPL-3.0-or-later"
 
 [dependencies]

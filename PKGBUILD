@@ -1,8 +1,8 @@
 # Maintainer: Joseph Woodruff <sectoidman@a7m2.me>
 pkgname=msiflash
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
-pkgdesc="Linux firmware tool for the MSI MPG 272UX OLED (RTD2739 scaler, VL817/VL103R Share-SPI, NUC1261 MCU)"
+pkgdesc="Linux firmware tool for MSI MPG QD-OLED monitors (MPG 272URX; MPG 322URX EXPERIMENTAL)"
 arch=('x86_64')
 license=('GPL-3.0-or-later')
 depends=()

@@ -1,8 +1,11 @@
 # msiflash
 
-Linux firmware tool for the **MSI MPG 272UX OLED** monitor, built as a single static Rust binary.
+Linux firmware tool for **MSI MPG QD-OLED** monitors, built as a single static Rust binary.
 
-Requires the monitor's USB upstream cable connected to your Linux host. Operations are read-only by default; every flash command requires explicit confirmation (`FLASH` or `--yes`).
+- **MSI MPG 272URX QD-OLED** (`mpg272urx`) — live-verified end-to-end across all three subsystems.
+- **MSI MPG 322URX QD-OLED** (`mpg322urx`) — **EXPERIMENTAL** (statically validated; unverified on live hardware — flash/write operations are enabled at your own risk).
+
+Requires the monitor's USB upstream cable connected to your Linux host. Connected monitors are auto-detected non-intrusively (if multiple supported monitors are attached, `msiflash` prompts you to choose, or pass `--model <mpg272urx|mpg322urx>`). Operations are read-only by default; every flash command requires explicit confirmation (`FLASH` or `--yes`), and cross-model images are always refused.
 
 ## Supported subsystems
 
@@ -73,7 +76,7 @@ msiflash hub flash hub_backup.bin --backup hub_backup.bin
 msiflash mcu flash MPG272URX_UART_ALED_M22_V6_1.bin
 ```
 
-Additional read-only commands: `scaler info --isp` (both A/B slots), `scaler verify <image> [--full]` (fast hardware CRC ~2–5 s or byte-for-byte), `hub backup`, and `mcu ldrom-info` (gated read-only LDROM probe; reboots MCU briefly, no flash writes). For `scaler flash`, pass `--from-slot a|b` when rolling back from an 8 MiB dump, or `--no-backup` to skip the pre-flash backup and rely on A/B redundancy (still verifies the live bank-0 partition table and EDID).
+Additional read-only commands: `scaler info --isp` (both A/B slots, live protection/SR & `#WP` registers), `scaler verify <image> [--full]` (fast hardware CRC ~2–5 s or byte-for-byte), `hub backup`, and `mcu ldrom-info` (gated read-only LDROM probe; reboots MCU briefly, no flash writes). Pass `--model <mpg272urx|mpg322urx>` anywhere to pin a model explicitly (otherwise auto-detected, with an interactive picker when multiple supported monitors are connected). For `scaler flash`, pass `--from-slot a|b` when rolling back from an 8 MiB dump, or `--no-backup` to skip the pre-flash backup and rely on A/B redundancy (still verifies the live bank-0 partition table and EDID).
 
 <details>
 <summary>Example flash output (scaler, USB-C PD, and MCU)</summary>
@@ -152,7 +155,7 @@ Backups refuse to overwrite existing files, and all HID bridge operations take a
 
 ### Scaler (`scaler flash`)
 
-- Validates the payload header for the MSI MPG 272UX OLED panel offline and cross-checks live inactive-slot metadata against bank 0's partition table.
+- Validates the payload header for the detected monitor model/panel offline (refusing cross-model images) and cross-checks live inactive-slot metadata against bank 0's partition table.
 - Auto-saves a verified active-slot backup and live EDID before erasing (or reuses a verified `--backup`; skippable with `--no-backup`).
 - Hard-blocks writes to bank 0, the active slot, and reserved/NVRAM banks.
 - Erases and programs with per-bank hardware CRC **and** full 64 KiB byte-for-byte read-back, with no automatic retries.

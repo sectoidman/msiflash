@@ -1,4 +1,4 @@
-//! NUC1261SE4AE control/ALED/UART MCU (docs/aled-uart/protocol.md).
+//! NUC1261SE4AE control/ALED/UART MCU (docs/protocols/nuc1261-isp.md).
 //!
 //! APROM-mode queries (report 0x01 on 1462:3FA4), read-only LDROM round-trip,
 //! and gated APROM-only NuMicro ISP update (including direct LDROM recovery
@@ -6,6 +6,7 @@
 //! written; CMD_ERASE_ALL is deliberately not implemented.
 
 use crate::hidraw::{self, HidIo, Hidraw};
+use crate::models::{self, ModelId, ModelProfile};
 use crate::scaler::{Tunnel, IFACE, PID, REQUIRED_REPORT_IDS, VID};
 use crate::ui;
 use crate::util::{self, be32, err, le16, le32, Result};
@@ -83,7 +84,7 @@ pub struct ApromImage {
     pub len: usize,
 }
 
-pub fn validate_aprom(img: &[u8]) -> io::Result<ApromImage> {
+fn check_aprom_common(img: &[u8]) -> io::Result<()> {
     if img.len() > MAX_APROM || img.len() < 0x100 {
         return Err(err(format!(
             "APROM image size {} outside 0x100..={MAX_APROM}",
@@ -110,16 +111,6 @@ pub fn validate_aprom(img: &[u8]) -> io::Result<ApromImage> {
             )));
         }
     }
-    // Model-index scan: "Inde" + model byte; version byte follows at +8.
-    let mut found = None;
-    for pos in util::find_all(img, b"Inde") {
-        if pos + 8 < img.len() && img[pos + 4] == MODEL_INDEX {
-            found = Some((img[pos + 4], img[pos + 8]));
-            break;
-        }
-    }
-    let (model_index, version) = found
-        .ok_or_else(|| err("no \"Inde\" signature with model index 0xAF (MPG 272UX/272URX)"))?;
     // USB device descriptor: 18-byte descriptor (0x12, type 0x01) carrying
     // VID 0x1462 / PID 0x3FA4 at descriptor offset 8..11.
     let desc_ok = img.windows(12).any(|w| {
@@ -133,11 +124,58 @@ pub fn validate_aprom(img: &[u8]) -> io::Result<ApromImage> {
     if !desc_ok {
         return Err(err("no 1462:3FA4 USB device descriptor found in image"));
     }
+    Ok(())
+}
+
+/// Validate a candidate APROM image against an explicit expected `model_index`.
+pub fn validate_aprom_for(img: &[u8], expected_model_index: u8) -> io::Result<ApromImage> {
+    check_aprom_common(img)?;
+    // Model-index scan: "Inde" + model byte; version byte follows at +8.
+    let mut found = None;
+    for pos in util::find_all(img, b"Inde") {
+        if pos + 8 < img.len() && img[pos + 4] == expected_model_index {
+            found = Some((img[pos + 4], img[pos + 8]));
+            break;
+        }
+    }
+    let (model_index, version) = found.ok_or_else(|| {
+        err(format!(
+            "no \"Inde\" signature with expected model index {expected_model_index:#04x}"
+        ))
+    })?;
     Ok(ApromImage {
         version,
         model_index,
         len: img.len(),
     })
+}
+
+/// Validate an APROM image and auto-identify which supported `ModelProfile` it targets.
+pub fn detect_aprom_profile(img: &[u8]) -> io::Result<(ApromImage, &'static ModelProfile)> {
+    check_aprom_common(img)?;
+    for pos in util::find_all(img, b"Inde") {
+        if pos + 8 < img.len() {
+            let idx = img[pos + 4];
+            if let Some(p) = models::match_by_aprom_index(idx) {
+                return Ok((
+                    ApromImage {
+                        version: img[pos + 8],
+                        model_index: idx,
+                        len: img.len(),
+                    },
+                    p,
+                ));
+            }
+        }
+    }
+    Err(err(
+        "no \"Inde\" signature matching any supported MSI monitor model index (0xAF / 0xAE)",
+    ))
+}
+
+/// Validate an APROM image against the MPG 272URX profile (`0xAF`).
+pub fn validate_aprom(img: &[u8]) -> io::Result<ApromImage> {
+    validate_aprom_for(img, MODEL_INDEX)
 }
 
 pub fn aprom_sum16(img: &[u8]) -> u16 {
@@ -426,23 +464,24 @@ fn mcu_base_rows(b0: &B0Info, pdid: u32, ldrom_fwver: Option<u8>) -> Vec<(&'stat
     ]
 }
 
-pub fn info() -> Result<()> {
+pub fn info(model_opt: Option<ModelId>) -> Result<()> {
     let _lock = hidraw::session_lock()?;
-    let dev = match hidraw::find(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS) {
-        Ok(d) => d,
+    let mon = match models::select_monitor(model_opt) {
+        Ok(m) => m,
         Err(e) => {
             if hidraw::find(LDROM_VID, LDROM_PID, None, &[]).is_ok() {
                 return Err(err(
                     "1462:3fa4 not found, but MCU is present in LDROM bootloader mode (0416:3f00) — run `msiflash mcu flash <image>` to recover",
                 ).into());
             }
-            return Err(e.into());
+            return Err(e);
         }
     };
-    let mut hid = Hidraw::open(&dev)?;
+    let mut hid = Hidraw::open(&mon.hidraw)?;
     let b0 = parse_b0(&aprom_query(&mut hid, 0xB0)?);
     let pdid = parse_b2(&aprom_query(&mut hid, 0xB2)?);
-    let rows = mcu_base_rows(&b0, pdid, None);
+    let mut rows = vec![("Model", models::format_model_label(mon.profile))];
+    rows.extend(mcu_base_rows(&b0, pdid, None));
     ui::card("NUC1261SE4AE · Control / ALED / UART MCU", &rows);
     if pdid != PDID_NUC1261SE4AE {
         return Err(err("unexpected MCU part").into());
@@ -452,21 +491,29 @@ pub fn info() -> Result<()> {
 
 /// Read-only LDROM round-trip (§4.2a): reboot to bootloader, query, return.
 /// No flash writes; USB re-enumerates, DisplayPort unaffected.
-pub fn ldrom_info(yes: bool) -> Result<()> {
+pub fn ldrom_info(model_opt: Option<ModelId>, yes: bool) -> Result<()> {
+    let _lock = hidraw::session_lock()?;
+    let mon = models::select_monitor(model_opt)?;
+    let mut confirm_rows = vec![
+        ("Model", models::format_model_label(mon.profile)),
+        ("Action", "Reboot MCU into LDROM bootloader (0416:3f00) and back".into()),
+        ("Flash Impact", ui::badge_ok("read-only · zero flash writes")),
+        ("Side Effect", "USB re-enumerates briefly; DisplayPort video unaffected".into()),
+        ("Permissions", "Requires udev access for 0416:3f00 (udev/72-msi-mpg272ux.rules)".into()),
+    ];
+    if mon.profile.experimental {
+        confirm_rows.push((
+            "Warning",
+            ui::badge_warn("EXPERIMENTAL model — unverified on live hardware; proceed at your own risk"),
+        ));
+    }
     ui::confirm_card(
         yes,
         "BOOT",
         "Gated Operation · NUC1261 LDROM Round-Trip",
-        &[
-            ("Action", "Reboot MCU into LDROM bootloader (0416:3f00) and back".into()),
-            ("Flash Impact", ui::badge_ok("read-only · zero flash writes")),
-            ("Side Effect", "USB re-enumerates briefly; DisplayPort video unaffected".into()),
-            ("Permissions", "Requires udev access for 0416:3f00 (udev/72-msi-mpg272ux.rules)".into()),
-        ],
+        &confirm_rows,
     )?;
-    let _lock = hidraw::session_lock()?;
-    let dev = hidraw::find(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS)?;
-    let mut hid = Hidraw::open(&dev)?;
+    let mut hid = Hidraw::open(&mon.hidraw)?;
     let b0_before = parse_b0(&aprom_query(&mut hid, 0xB0)?);
     let pdid_before = parse_b2(&aprom_query(&mut hid, 0xB2)?);
 
@@ -478,16 +525,17 @@ pub fn ldrom_info(yes: bool) -> Result<()> {
     let (fwver, pdid, config0, config1) = query_res?;
 
     let sp2 = ui::spinner("Waiting for 1462:3fa4 to return & probing scaler bridge…");
-    let mut mon = hidraw::wait_and_open(
+    let mut mon_hid = hidraw::wait_and_open_for(
         VID,
         PID,
         Some(IFACE),
         REQUIRED_REPORT_IDS,
+        mon.hidraw.usb_syspath.as_deref(),
         Duration::from_secs(15),
     )?;
-    let b0_after = parse_b0(&aprom_query(&mut mon, 0xB0)?);
-    let pdid_after = parse_b2(&aprom_query(&mut mon, 0xB2)?);
-    scaler_probe(&mut mon)?;
+    let b0_after = parse_b0(&aprom_query(&mut mon_hid, 0xB0)?);
+    let pdid_after = parse_b2(&aprom_query(&mut mon_hid, 0xB2)?);
+    scaler_probe(&mut mon_hid)?;
     sp2.finish();
 
     let cbs = (config0 >> 6) & 3;
@@ -511,7 +559,8 @@ pub fn ldrom_info(yes: bool) -> Result<()> {
         ui::badge_err("APROM state changed across round-trip")
     };
 
-    let mut rows = mcu_base_rows(&b0_after, pdid, Some(fwver));
+    let mut rows = vec![("Model", models::format_model_label(mon.profile))];
+    rows.extend(mcu_base_rows(&b0_after, pdid, Some(fwver)));
     rows.extend([
         ("CONFIG0 / 1", format!("{config0:#010x}  /  {config1:#010x}")),
         ("CBS (7:6)", cbs_str),
@@ -526,14 +575,21 @@ pub fn ldrom_info(yes: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn check_image(path: &Path) -> Result<()> {
+pub fn check_image(path: &Path, model_opt: Option<ModelId>) -> Result<()> {
     let img = fs::read(path)?;
-    let meta = validate_aprom(&img)?;
+    let (meta, profile) = match model_opt {
+        Some(id) => {
+            let p = models::profile(id);
+            (validate_aprom_for(&img, p.model_index)?, p)
+        }
+        None => detect_aprom_profile(&img)?,
+    };
     let sum = aprom_sum16(&img);
     ui::card(
         "NUC1261SE4AE · APROM Image Validation",
         &[
             ("File", ui::bold(path.display())),
+            ("Target Model", models::format_model_label(profile)),
             ("Size", format!("{} bytes (<= {} max)", ui::commas(meta.len), ui::commas(MAX_APROM))),
             ("APROM Version", ui::accent(fmt_ver(meta.version))),
             ("Model Index", format!("{:#04x}  {}", meta.model_index, ui::badge_ok("Inde marker matched"))),
@@ -550,54 +606,93 @@ pub fn check_image(path: &Path) -> Result<()> {
 /// Gated APROM-only update (§4.3). Supports normal APROM-to-LDROM entry on
 /// `1462:3FA4` AND automatic LDROM recovery when `0416:3F00` is already present.
 /// LDROM and CONFIG are never modified.
-pub fn flash(image_path: &Path, yes: bool) -> Result<()> {
+pub fn flash(image_path: &Path, model_opt: Option<ModelId>, yes: bool) -> Result<()> {
+    // Offline pre-check: validate image structure & identify target model with zero USB I/O.
     let img = fs::read(image_path)?;
-    let v = validate_aprom(&img)?;
+    let (v, img_profile) = match model_opt {
+        Some(id) => {
+            let p = models::profile(id);
+            (validate_aprom_for(&img, p.model_index)?, p)
+        }
+        None => detect_aprom_profile(&img)?,
+    };
     let sha = util::sha256_hex(&img);
     let sum = aprom_sum16(&img);
 
     let _lock = hidraw::session_lock()?;
-    let (mut ld_hid, recovery_mode) =
-        if let Ok(dev) = hidraw::find(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS) {
-            let mut hid = Hidraw::open(&dev)?;
+    let (mut ld_hid, recovery_mode, target_profile, usb_syspath) =
+        if !hidraw::find_all(VID, PID, Some(IFACE), REQUIRED_REPORT_IDS).is_empty() {
+            let mon = models::select_monitor(model_opt)?;
+            if img_profile.id != mon.profile.id {
+                return Err(err(format!(
+                    "cross-model refusal: image is for {} ({:#04x}), connected monitor is {} ({:#04x})",
+                    img_profile.slug, img_profile.model_index, mon.profile.slug, mon.profile.model_index
+                ))
+                .into());
+            }
+            let mut hid = Hidraw::open(&mon.hidraw)?;
             let b0 = parse_b0(&aprom_query(&mut hid, 0xB0)?);
             let pdid = parse_b2(&aprom_query(&mut hid, 0xB2)?);
             if pdid != PDID_NUC1261SE4AE {
                 return Err(err(format!("PDID {pdid:#010x} != NUC1261SE4AE — refusing")).into());
             }
+            let mut rows = vec![
+                ("Model", models::format_model_label(mon.profile)),
+                ("Image", format!("{}  ({} bytes)", ui::bold(image_path.display()), ui::commas(img.len()))),
+                ("SHA-256", sha.clone()),
+                ("Version", format!("{}  →  {}", fmt_ver(b0.aprom_ver), ui::accent(fmt_ver(v.version)))),
+                ("Expected Sum16", format!("{sum:#06x}")),
+                ("Scope", "APROM only · LDROM & CONFIG0/1 are never modified".into()),
+                ("Warning", ui::badge_warn("One-way — LDROM cannot read back APROM; archive current bin first")),
+                ("Permissions", "Requires udev access for 0416:3f00 (udev/72-msi-mpg272ux.rules)".into()),
+            ];
+            if mon.profile.experimental {
+                rows.push((
+                    "Experimental",
+                    ui::badge_warn("EXPERIMENTAL model — unverified on live hardware; proceed at your own risk"),
+                ));
+            }
             ui::confirm_card(
                 yes,
                 "FLASH",
                 "Gated Operation · NUC1261 APROM Flash",
-                &[
-                    ("Image", format!("{}  ({} bytes)", ui::bold(image_path.display()), ui::commas(img.len()))),
-                    ("SHA-256", sha.clone()),
-                    ("Version", format!("{}  →  {}", fmt_ver(b0.aprom_ver), ui::accent(fmt_ver(v.version)))),
-                    ("Expected Sum16", format!("{sum:#06x}")),
-                    ("Scope", "APROM only · LDROM & CONFIG0/1 are never modified".into()),
-                    ("Warning", ui::badge_warn("One-way — LDROM cannot read back APROM; archive current bin first")),
-                    ("Permissions", "Requires udev access for 0416:3f00 (udev/72-msi-mpg272ux.rules)".into()),
-                ],
+                &rows,
             )?;
             let sp = ui::spinner("Rebooting MCU into LDROM (0416:3f00)…");
             let ld = enter_ldrom(hid)?;
             sp.finish();
-            (ld, false)
+            (ld, false, mon.profile, mon.hidraw.usb_syspath)
         } else if let Ok(ld_dev) = hidraw::find(LDROM_VID, LDROM_PID, None, &[]) {
+            let prof = models::select_profile_for_ldrom(model_opt)?;
+            if img_profile.id != prof.id {
+                return Err(err(format!(
+                    "cross-model refusal: image is for {} ({:#04x}), selected LDROM target is {} ({:#04x})",
+                    img_profile.slug, img_profile.model_index, prof.slug, prof.model_index
+                ))
+                .into());
+            }
+            let mut rows = vec![
+                ("Model", models::format_model_label(prof)),
+                ("Device", ui::badge_warn("0416:3f00 LDROM already active (1462:3fa4 absent)")),
+                ("Image", format!("{}  ({} bytes)", ui::bold(image_path.display()), ui::commas(img.len()))),
+                ("SHA-256", sha.clone()),
+                ("Target Version", ui::accent(fmt_ver(v.version))),
+                ("Expected Sum16", format!("{sum:#06x}")),
+                ("Scope", "APROM only · LDROM & CONFIG0/1 are never modified".into()),
+            ];
+            if prof.experimental {
+                rows.push((
+                    "Experimental",
+                    ui::badge_warn("EXPERIMENTAL model — unverified on live hardware; proceed at your own risk"),
+                ));
+            }
             ui::confirm_card(
                 yes,
                 "FLASH",
                 "LDROM Recovery · NUC1261 APROM Flash",
-                &[
-                    ("Device", ui::badge_warn("0416:3f00 LDROM already active (1462:3fa4 absent)")),
-                    ("Image", format!("{}  ({} bytes)", ui::bold(image_path.display()), ui::commas(img.len()))),
-                    ("SHA-256", sha.clone()),
-                    ("Target Version", ui::accent(fmt_ver(v.version))),
-                    ("Expected Sum16", format!("{sum:#06x}")),
-                    ("Scope", "APROM only · LDROM & CONFIG0/1 are never modified".into()),
-                ],
+                &rows,
             )?;
-            (Hidraw::open(&ld_dev)?, true)
+            (Hidraw::open(&ld_dev)?, true, prof, ld_dev.usb_syspath)
         } else {
             return Err(err(
                 "neither 1462:3fa4 (APROM) nor 0416:3f00 (LDROM recovery) hidraw device found",
@@ -609,16 +704,17 @@ pub fn flash(image_path: &Path, yes: bool) -> Result<()> {
     drop(ld_hid); // close disconnected LDROM handle before waiting for APROM
 
     let sp = ui::spinner("Waiting for 1462:3fa4 to reboot & verifying scaler bridge…");
-    let mut mon = hidraw::wait_and_open(
+    let mut mon_hid = hidraw::wait_and_open_for(
         VID,
         PID,
         Some(IFACE),
         REQUIRED_REPORT_IDS,
+        usb_syspath.as_deref(),
         Duration::from_secs(15),
     )?;
-    let b0a = parse_b0(&aprom_query(&mut mon, 0xB0)?);
-    let pdid_a = parse_b2(&aprom_query(&mut mon, 0xB2)?);
-    scaler_probe(&mut mon)?;
+    let b0a = parse_b0(&aprom_query(&mut mon_hid, 0xB0)?);
+    let pdid_a = parse_b2(&aprom_query(&mut mon_hid, 0xB2)?);
+    scaler_probe(&mut mon_hid)?;
     sp.finish();
     if b0a.aprom_ver != v.version
         || b0a.aprom_checksum != dev_sum as u32
@@ -633,6 +729,7 @@ pub fn flash(image_path: &Path, yes: bool) -> Result<()> {
     ui::card(
         "NUC1261SE4AE · APROM Update Complete",
         &[
+            ("Model", models::format_model_label(target_profile)),
             ("APROM Version", ui::accent(fmt_ver(b0a.aprom_ver))),
             ("Checksum", format!("{:#06x}  {}", b0a.aprom_checksum, ui::badge_ok("matched"))),
             ("PDID", format!("{pdid_a:#010x}  {}", ui::badge_ok("NUC1261SE4AE"))),

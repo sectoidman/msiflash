@@ -1,4 +1,4 @@
-//! RTD2739 scaler I2C-over-HID ISP tunnel (docs/scaler/protocol.md).
+//! RTD2739 scaler I2C-over-HID ISP tunnel (docs/protocols/rtd2739-isp.md).
 //!
 //! Operation classes are kept separate: control (0x6E/0x6A DDC-style),
 //! MCU-register (0x94/0x95), scaler F4/F5 paged registers. Raw-SPI is a
@@ -236,8 +236,8 @@ pub fn parse_slot(rec: &[u8]) -> io::Result<SlotRecord> {
         terminator: f[9],
     };
     if s.terminator != 0xFFFF
-        || s.flag_end != s.flag_offset + s.flag_len
-        || s.sector_base != s.flag_sector * 0x1000
+        || s.flag_offset.checked_add(s.flag_len) != Some(s.flag_end)
+        || s.flag_sector.checked_mul(0x1000) != Some(s.sector_base)
         || s.end_bank < s.start_bank
     {
         return Err(err("slot record inconsistent"));
@@ -261,9 +261,42 @@ pub fn check_geometry(a: &SlotRecord, b: &SlotRecord) -> io::Result<()> {
         && a.flag_offset == 0xE304
         && b.flag_offset == 0xF304;
     if !ok {
-        return Err(err("bank-0 partition table does not match the confirmed MPG 272UX layout"));
+        return Err(err("bank-0 partition table does not match the confirmed dual-slot layout"));
     }
     Ok(())
+}
+
+/// Scan a 64 KiB Bank-0 image for two consecutive valid 20-byte `SlotRecord`s
+/// where one slot matches the live `(ca_start, ca_flag)` inactive target.
+/// Used by `scaler info --isp` on experimental models if the table moves from `0x00A62C`.
+pub fn scan_bank0_table(
+    bank0: &[u8],
+    ca_start: u16,
+    ca_flag: u32,
+) -> Option<(usize, SlotRecord, SlotRecord)> {
+    if bank0.len() < 40 {
+        return None;
+    }
+    for off in (0..=bank0.len() - 40).step_by(2) {
+        let Ok(a) = parse_slot(&bank0[off..off + 20]) else {
+            continue;
+        };
+        let Ok(b) = parse_slot(&bank0[off + 20..off + 40]) else {
+            continue;
+        };
+        if a.flag_bank != 1 || b.flag_bank != 1 || a.flag_len != 5 || b.flag_len != 5 {
+            continue;
+        }
+        if a.bank_count() == 0 || b.bank_count() == 0 || a.end_bank >= b.start_bank {
+            continue;
+        }
+        let matches_a = ca_start == a.start_bank && ca_flag == a.flag_addr();
+        let matches_b = ca_start == b.start_bank && ca_flag == b.flag_addr();
+        if matches_a || matches_b {
+            return Some((off, a, b));
+        }
+    }
+    None
 }
 
 pub fn decode_ca02(r: &[u8]) -> io::Result<(u16, u8)> {
@@ -343,8 +376,11 @@ pub fn parse_slot_identity(raw: &[u8]) -> io::Result<Option<SlotIdentity>> {
 }
 
 /// Offline pre-flash validation of a 56-bank scaler update payload's `+0x00F800`
-/// identity header (§2.3).
-pub fn validate_scaler_image(image: &[u8]) -> io::Result<SlotIdentity> {
+/// identity header against a specific `ModelProfile`.
+pub fn validate_scaler_image_for(
+    image: &[u8],
+    profile: &crate::models::ModelProfile,
+) -> io::Result<SlotIdentity> {
     let start = SLOT_IDENTITY_OFFSET as usize;
     let end = start + SLOT_IDENTITY_LEN;
     if image.len() < end {
@@ -352,26 +388,52 @@ pub fn validate_scaler_image(image: &[u8]) -> io::Result<SlotIdentity> {
     }
     let id = parse_slot_identity(&image[start..end])?
         .ok_or_else(|| err("scaler image +0x00F800 identity header is blank (0xFF)"))?;
-    if id.model != EXPECTED_MODEL {
+    if id.model != profile.scaler_model {
         return Err(err(format!(
-            "scaler image model {:?} != expected {:?}",
-            id.model, EXPECTED_MODEL
+            "scaler image model {:?} != expected {:?} ({})",
+            id.model, profile.scaler_model, profile.slug
         )));
     }
-    if id.panel != EXPECTED_PANEL {
+    if id.panel != profile.scaler_panel {
         return Err(err(format!(
-            "scaler image panel {:?} != expected {:?}",
-            id.panel, EXPECTED_PANEL
+            "scaler image panel {:?} != expected {:?} ({})",
+            id.panel, profile.scaler_panel, profile.slug
         )));
     }
     if let Some(idx) = id.model_index {
-        if idx != EXPECTED_MODEL_INDEX {
+        if idx != profile.model_index {
             return Err(err(format!(
-                "scaler image model index {idx:#04x} != expected {EXPECTED_MODEL_INDEX:#04x}"
+                "scaler image model index {idx:#04x} != expected {:#04x} ({})",
+                profile.model_index, profile.slug
             )));
         }
     }
     Ok(id)
+}
+
+/// Detect which supported `ModelProfile` a 56-bank scaler image belongs to.
+pub fn detect_scaler_image_profile(
+    image: &[u8],
+) -> io::Result<(SlotIdentity, &'static crate::models::ModelProfile)> {
+    let start = SLOT_IDENTITY_OFFSET as usize;
+    let end = start + SLOT_IDENTITY_LEN;
+    if image.len() < end {
+        return Err(err("scaler image too short for +0x00F800 identity header"));
+    }
+    let id = parse_slot_identity(&image[start..end])?
+        .ok_or_else(|| err("scaler image +0x00F800 identity header is blank (0xFF)"))?;
+    let p = crate::models::match_by_scaler_header(&id).ok_or_else(|| {
+        err(format!(
+            "scaler image model={:?} panel={:?} index={:?} does not match any supported MSI monitor profile",
+            id.model, id.panel, id.model_index
+        ))
+    })?;
+    Ok((id, p))
+}
+
+/// Offline pre-flash validation against the MPG 272URX profile.
+pub fn validate_scaler_image(image: &[u8]) -> io::Result<SlotIdentity> {
+    validate_scaler_image_for(image, &crate::models::MPG272URX)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -524,8 +586,9 @@ fn mcu_write_allowed(reg: u8, val: u8, write_phase: bool) -> bool {
             read_ops.contains(&val) || (write_phase && write_ops.contains(&val))
         }
         0x61 => {
-            let read_ops = [0x9F, 0xAB, 0x90];
-            let write_ops = [0x05, 0x35, 0x15, 0x01, 0x31, 0x11, 0xD8, 0x20];
+            // Read-only ID + RDSR (0x05/0x35/0x15) opcodes; WRSR & erase remain write-gated.
+            let read_ops = [0x9F, 0xAB, 0x90, 0x05, 0x35, 0x15];
+            let write_ops = [0x01, 0x31, 0x11, 0xD8, 0x20];
             read_ops.contains(&val) || (write_phase && write_ops.contains(&val))
         }
         0x62 => write_phase && val == 0x06, // WREN opcode (§11.1 step 4)
@@ -984,9 +1047,9 @@ impl<'a> Tunnel<'a> {
         Err(err(format!("timeout waiting for MCU {reg:#04x} mask {mask:#04x}")))
     }
 
-    /// Both flash identification sequences (§6). Returns the eight-byte
-    /// operation-order sequence; requires JEDEC C8 40 17 in both groups.
-    pub fn identify_flash(&mut self) -> io::Result<[u8; 8]> {
+    /// Both flash identification sequences (§6) without rejecting unknown JEDEC
+    /// parts (used by `scaler info --isp` to report non-GD25Q64C chips).
+    pub fn identify_flash_raw(&mut self) -> io::Result<[u8; 8]> {
         let jedec = |t: &mut Self| -> io::Result<[u8; 3]> {
             t.write_mcu(0x60, 0x60)?;
             t.write_mcu(0x61, 0x9F)?;
@@ -1019,13 +1082,33 @@ impl<'a> Tunnel<'a> {
         self.wait_idle_60()?;
         let _discard = self.read_mcu(0x67, 1)?;
         let last = self.read_mcu(0x68, 1)?[0];
-        if j1 != JEDEC_GD25Q64C || j2 != JEDEC_GD25Q64C {
+        Ok([j1[0], j1[1], j1[2], b3, j2[0], j2[1], j2[2], last])
+    }
+
+    /// Both flash identification sequences (§6). Returns the eight-byte
+    /// operation-order sequence; requires JEDEC C8 40 17 in both groups.
+    pub fn identify_flash(&mut self) -> io::Result<[u8; 8]> {
+        let fid = self.identify_flash_raw()?;
+        if fid[0..3] != JEDEC_GD25Q64C || fid[4..7] != JEDEC_GD25Q64C {
             return Err(err(format!(
                 "flash JEDEC {:02x?}/{:02x?} != GD25Q64C C8 40 17 — stopping",
-                j1, j2
+                &fid[0..3],
+                &fid[4..7]
             )));
         }
-        Ok([j1[0], j1[1], j1[2], b3, j2[0], j2[1], j2[2], last])
+        Ok(fid)
+    }
+
+    /// Read-only SPI status register inspection (`0x05`, `0x35`, `0x15`).
+    pub fn read_sr_ro(&mut self, op: u8) -> io::Result<u8> {
+        if !matches!(op, 0x05 | 0x35 | 0x15) {
+            return Err(err("bad RDSR opcode"));
+        }
+        self.write_mcu(0x60, 0x42)?;
+        self.write_mcu(0x61, op)?;
+        self.write_mcu(0x60, 0x43)?;
+        self.wait_idle_60()?;
+        Ok(self.read_mcu(0x67, 1)?[0])
     }
 
     // Sequential read engine (§7) ----------------------------------------------
@@ -1098,14 +1181,7 @@ impl<'a> Tunnel<'a> {
     }
 
     pub fn read_sr(&mut self, _auth: &WriteAuth, op: u8) -> io::Result<u8> {
-        if !matches!(op, 0x05 | 0x35 | 0x15) {
-            return Err(err("bad RDSR opcode"));
-        }
-        self.write_mcu(0x60, 0x42)?;
-        self.write_mcu(0x61, op)?;
-        self.write_mcu(0x60, 0x43)?;
-        self.wait_idle_60()?;
-        Ok(self.read_mcu(0x67, 1)?[0])
+        self.read_sr_ro(op)
     }
 
     fn wrsr(&mut self, _auth: &WriteAuth, op: u8, val: u8) -> io::Result<()> {

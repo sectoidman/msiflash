@@ -27,6 +27,20 @@ fn confirm(interactive: bool, token: &str, title: &str, rows: &[(&str, String)])
 }
 
 fn demo_scaler(interactive: bool, fast: bool) {
+    ui::card(
+        "Multiple Supported Monitors Detected",
+        &[
+            ("[1]", "MSI MPG 272URX QD-OLED  ·  FW.021  ·  /dev/hidraw3 (usb 1-2.1.4)".into()),
+            (
+                "[2]",
+                format!(
+                    "MSI MPG 322URX QD-OLED  {}  ·  FW.024  ·  /dev/hidraw7 (usb 1-3.1.4)",
+                    ui::badge_warn("EXPERIMENTAL")
+                ),
+            ),
+        ],
+    );
+
     ui::warn("entering ISP mode — screen will briefly blank/reset");
     let pb_v = ui::steps_bar(56, "Verify CRCs");
     for bank in 58..=113 {
@@ -39,6 +53,7 @@ fn demo_scaler(interactive: bool, fast: bool) {
     ui::card(
         "RTD2739 Scaler · Flash Verification",
         &[
+            ("Model", "MSI MPG 272URX QD-OLED".into()),
             ("Image", ui::bold("FW.021.bin")),
             ("Target", "Slot B (banks 58..113 · active)".into()),
             ("Mode", "fast hardware range CRC-8 (56 banks)".into()),
@@ -52,15 +67,17 @@ fn demo_scaler(interactive: bool, fast: bool) {
         "FLASH",
         "Gated Operation · RTD2739 Scaler A/B Flash",
         &[
-            ("Image", format!("{}  (56-bank update payload)", ui::bold("FW.021.bin"))),
+            ("Model", format!("MSI MPG 322URX QD-OLED  {}", ui::badge_warn("EXPERIMENTAL"))),
+            ("Image", format!("{}  (56-bank update payload)", ui::bold("V024.bin"))),
             (
                 "Payload ID",
-                format!("{}  ·  MPG272UX OLED  ·  SDC QMC265AA01-D01", ui::accent("FW.021")),
+                format!("{}  ·  MPG322UX OLED  ·  SDC QMC315AA01-D01", ui::accent("FW.024")),
             ),
-            ("SHA-256", "4516c7a405c26d9ddde167672cf5fb593196ec39ec164e7911ff6d975e5e535b".into()),
+            ("SHA-256", "d02b5abb341079d3e726a13e8b8ccf6cb2c39be46e1443c1d0e0a436ee9c1345".into()),
             ("Target", "inactive slot (live CA; active slot & bank 0 locked)".into()),
             ("Backup", "./scaler_backup_20261225_094500Z.bin  (will auto-save verified active-slot 56-bank backup first)".into()),
             ("Runtime", "~19 min (~7.5 min active-slot backup + ~11–12 min flash) · use `systemd-inhibit --what=sleep:idle`".into()),
+            ("Warning", ui::badge_warn("EXPERIMENTAL model — unverified on live hardware; proceed at your own risk")),
         ],
     );
 
