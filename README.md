@@ -1,155 +1,137 @@
 # msiflash
 
-Clean-room Linux firmware tool for the **MSI MPG 272UX OLED** monitor.
-Single static Rust binary.
+Linux firmware tool for the **MSI MPG 272UX OLED** monitor, built as a single static Rust binary.
 
-Implemented using clean-room methods, with the data provided
-in `docs/` (HANDOFF.md, the three in-scope protocol guides, and
-test-vectors.json). No vendor packages, extracted binaries, dumps, or
-proprietary implementation artifacts were consulted or imported.
+Requires the monitor's USB upstream cable connected to your Linux host. Operations are read-only by default; every flash command requires explicit confirmation (`FLASH` or `--yes`).
 
-## Subsystems
+## Supported subsystems
 
-| Subsystem | Commands | Notes |
+| Subsystem | What it flashes | Backup & recovery |
 |---|---|---|
-| RTD2739 scaler (8 MiB GD25Q64C, dual-slot A/B) | `scaler info`, `scaler backup`, `scaler check-image`, `scaler verify`, `scaler flash` | Active-slot (56-bank) or `--full` (8 MiB) backup; fast CRC / `--full` verify; A/B flash & rollback |
-| VL817 + VL103R Share-SPI (256 KiB) | `hub info`, `hub backup`, `hub check-image`, `hub flash` | Full 256 KiB backup + VL103R primary-slot update (`0x20000–0x27FFF` only). VL817 hub (`0x00000–0x1FFFF`), Copy B fallback (`0x28000–0x2FFFF`), chip erase (`0xC7`), and soft replug (`0xF6`) are not touched. |
-| NUC1261SE4AE control/ALED/UART MCU | `mcu info`, `mcu ldrom-info`, `mcu check-image`, `mcu flash` | APROM-only updates; LDROM and CONFIG0/CONFIG1 are not touched. |
+| RTD2739 scaler | Inactive A/B firmware slot (56 banks, 3.5 MiB) | Active-slot or full 8 MiB backup; A/B rollback |
+| VL817 + VL103R USB-C hub/PD | VL103R primary USB-C PD slot only (hub firmware & Copy B fallback untouched) | Mandatory 256 KiB full-chip backup; rollback from backup |
+| NUC1261SE4AE control/lighting MCU | APROM only (LDROM bootloader & CONFIG untouched) | One-way (no APROM read-back); auto-recovers LDROM mode |
 
-## Build & Install
+## Install
+
+Requires Rust/Cargo, `make`, and static libc (`libc.a`, included in `glibc` on Arch; install `glibc-static` or `libc6-dev` on distros that package it separately).
 
 ```sh
-make                                          # static release binary (target/x86_64-unknown-linux-gnu/release/msiflash)
-make test                                     # offline spec-vector + engine tests + clippy
-make preview                                  # offline UI preview
-sudo make install                             # installs /usr/local/bin/msiflash + /etc/udev/rules.d/72-msi-mpg272ux.rules
-sudo make uninstall
+make                   # static binary: target/x86_64-unknown-linux-gnu/release/msiflash
+make test              # offline spec-vector + engine tests + clippy
+sudo make install      # installs /usr/local/bin/msiflash + /etc/udev/rules.d/72-msi-mpg272ux.rules
+sudo make uninstall    # removes binary + udev rules
 ```
 
-Packagers can override `PREFIX=/usr UDEVDIR=/usr/lib/udev/rules.d DESTDIR=<stage>` (udev reload is skipped when `DESTDIR` is set). On Arch, a `PKGBUILD` is also provided (`makepkg -si`, which installs `/usr/bin/msiflash` and `/usr/lib/udev/rules.d/72-msi-mpg272ux.rules` with pacman's udev reload hook).
+On Arch, a `PKGBUILD` is provided (`makepkg -si`). Packagers can override `PREFIX`, `UDEVDIR`, and `DESTDIR` (udev reload is skipped when `DESTDIR` is set).
 
-Dependencies: `nusb` (pure-Rust USB control transfers), `clap`, `sha2`, `crc`,
-`serde_json`, `libc`, `indicatif`, `console`. The hidraw transport is
-hand-rolled using libc (open/poll/read/write + sysfs enumeration) to match the documented
-timeout semantics exactly.
+### Unprivileged access (udev)
 
-## Unprivileged access (udev)
-
-`sudo make install` installs `udev/72-msi-mpg272ux.rules` automatically, or install it standalone:
+`sudo make install` and `makepkg -si` install `udev/72-msi-mpg272ux.rules` automatically. If running the binary without installing, install the rules manually:
 
 ```sh
 sudo cp udev/72-msi-mpg272ux.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
-Grants the active seat user access to the NUC1261 HID bridge (`1462:3fa4`,
-`0416:3f00`) and the VL817 hub control endpoints (`2109:0817`/`2109:2817`).
-Because those VIA VID:PIDs are generic, msiflash additionally verifies the
-VL817 chip registers (`0xF88E==0x38`, `0xF88F==0x35`) and the downstream
-topology (`1462:3FA4` on `2109:2817` Port 4) before any Share-SPI access.
+This grants the active seat user (`uaccess`) access to the monitor's HID bridge (`1462:3fa4`, `0416:3f00`) and VL817 hub (`2109:0817`, `2109:2817`). Because those VIA hub IDs are generic, `msiflash` verifies the VL817 chip ID and downstream monitor topology before any Share-SPI access.
+
+## Before you flash
+
+- **Connect the USB upstream cable** to your Linux host (DisplayPort/HDMI alone is not sufficient).
+- **Prevent host suspend during scaler operations**: run `scaler backup`, `scaler verify --full`, and `scaler flash` under `systemd-inhibit --what=sleep:idle`.
+- **Expect brief screen blanking during scaler ISP operations**: `scaler info --isp`, `scaler verify`, `scaler backup`, and `scaler flash` enter ISP mode and briefly blank/reset the display. Start from a clean power-cycled monitor and power-cycle afterwards (also reset OSD settings after `scaler flash`).
+- **Take one full 8 MiB scaler backup** (`scaler backup --full`, ~18 min) per monitor to archive bank 0, NVRAM/EDID, and factory firmware for worst-case external SPI programmer recovery.
+- **Full AC power cycle after `hub flash`**: remove and restore AC power after a USB-C PD update so the VL103R reloads from the updated primary slot.
+- **`mcu flash` is one-way**: the NuMicro LDROM bootloader cannot read back existing APROM. Archive a known-good APROM `.bin` before upgrading.
 
 ## Usage
 
+Pass `.bin` firmware images extracted from MSI's updater packages or prior `msiflash` backups. Run `msiflash <subsystem> <command> --help` for all flags and accepted image formats.
+
 ```sh
-msiflash scaler info                  # live running FW & dual-slot status (non-intrusive; no screen blank/reset)
-msiflash scaler info --isp            # also enter ISP to read bank-0 table, flags & both Slot A/B FW (briefly blanks screen)
-systemd-inhibit --what=sleep:idle msiflash scaler backup [scaler.bin] [--full]
-                                      # active-slot 56-bank backup (~7.5 min, manufacturer format) or --full 8 MiB (~18 min)
-msiflash scaler check-image FW.021.bin # offline validation of a 56-bank image or 8 MiB backup dump
-msiflash scaler verify FW.021.bin [--full] [--slot a|b]
-                                      # verify live flash against image (fast hardware CRCs ~2-5 s, or --full byte-for-byte; briefly blanks screen)
-systemd-inhibit --what=sleep:idle msiflash scaler flash FW.021.bin
-                                      # gated: auto-saves active-slot backup first (~19 min); pass --backup <existing> or --no-backup (~11-12 min)
-systemd-inhibit --what=sleep:idle msiflash scaler flash scaler.bin --backup scaler.bin [--from-slot a|b]
-                                      # roll back from a 56-bank active-slot backup or 8 MiB dump
+# Inspect running firmware (read-only; no screen blanking)
+msiflash scaler info
+msiflash hub info
+msiflash mcu info
 
-msiflash hub info                     # chip ID, RDSR, headers, primary (0x20000) & fallback (0x28000) PD versions
-msiflash hub backup [hub.bin]         # full 256 KiB Share-SPI dump (default: ./vl103r_backup_<UTC>.bin)
-msiflash hub check-image pd_0721.bin  # offline validation (32 KiB PD slot, MSI 256 KiB combined image, or hub backup)
-msiflash hub flash pd_0721.bin        # gated: auto-saves verified 256 KiB backup, flashes primary PD only; AC cycle after
-msiflash hub flash hub.bin --backup hub.bin
-                                      # roll back primary PD from a pre-update backup (or reuse existing backup)
-
-msiflash mcu info                     # APROM/LDROM version, board tag, APROM checksum, and PDID
-msiflash mcu ldrom-info               # gated read-only LDROM probe (type BOOT or --yes; reboots MCU, no flash writes)
+# Validate firmware images offline before touching the monitor
+msiflash scaler check-image FW.021.bin
+msiflash hub check-image pd_0721.bin
 msiflash mcu check-image MPG272URX_UART_ALED_M22_V6_1.bin
-                                      # offline validation of an APROM image (size, vectors, model marker, USB descriptor)
+
+# Scaler: full archival backup (~18 min), A/B flash (~19 min with auto-backup, ~11-12 min with --backup), and rollback
+systemd-inhibit --what=sleep:idle msiflash scaler backup --full
+systemd-inhibit --what=sleep:idle msiflash scaler flash FW.021.bin
+systemd-inhibit --what=sleep:idle msiflash scaler flash scaler_backup.bin --backup scaler_backup.bin
+
+# USB-C PD: flash primary slot (auto-saves 256 KiB backup; full AC cycle after) and rollback
+msiflash hub flash pd_0721.bin
+msiflash hub flash hub_backup.bin --backup hub_backup.bin
+
+# Control/lighting MCU: APROM-only update (one-way; auto-recovers LDROM 0416:3F00)
 msiflash mcu flash MPG272URX_UART_ALED_M22_V6_1.bin
-                                      # gated APROM-only update (one-way; auto-recovers if already in LDROM 0416:3F00)
 ```
 
-Backups refuse to overwrite existing files. Every dump gets a
-machine-readable JSON sidecar (`<dump>.json`) recording each validation check;
-a dump is only labelled a validated rollback image when every integrity check
-passes. All `1462:3FA4` operations take an advisory `flock`
-(`$XDG_RUNTIME_DIR/msiflash-1462-3fa4.lock`, fallback
-`/tmp/msiflash-<uid>-1462-3fa4.lock`, mode `0600`) so only one session drives
-the monitor. Run long scaler backups/verifies/flashes under `systemd-inhibit
---what=sleep:idle` so the host does not suspend mid-operation.
+Additional read-only commands: `scaler info --isp` (both A/B slots), `scaler verify <image> [--full]` (fast hardware CRC ~2–5 s or byte-for-byte), `hub backup`, and `mcu ldrom-info` (gated read-only LDROM probe; reboots MCU briefly, no flash writes). For `scaler flash`, pass `--from-slot a|b` when rolling back from an 8 MiB dump, or `--no-backup` to skip the pre-flash backup and rely on A/B redundancy (still verifies the live bank-0 partition table and EDID).
 
-### Write gates
+### Sample output
 
-- **scaler flash**: explicit operator confirmation (`FLASH` or `--yes`);
-  offline `+0x00F800` payload header check (`MPG272UX OLED`,
-  `SDC QMC265AA01-D01`, optional model index `0xAF`); auto-saves a verified
-  active-slot 56-bank backup + live EDID by default (or accepts an existing
-  verified 56-bank or 8 MiB `--backup`; `--no-backup` skips backup and relies
-  on A/B redundancy while still checking live bank-0 table & EDID); live
-  `CA 02` / `CA 04` must match the inactive slot in bank 0's partition table;
-  hard address blocklists (bank 0, active slot, banks 123/125/127); descending
-  56-bank erase/program with hardware range CRC **and** full 64 KiB
-  byte-for-byte read-back per bank; 5-byte flag commit only after all banks
-  pass; `#WP` and status-register save/restore on success **and** error paths;
-  post-reset boot-switch, running FW, and EDID verification. No automatic
-  retries on erase/program. Taking at least one full `--full` 8 MiB backup per
-  monitor is still recommended to archive bank 0, NVRAM/EDID, and factory
-  firmware for external SPI programmer recovery.
-- **hub flash**: explicit operator confirmation (`FLASH` or `--yes`);
-  auto-saves a verified 256 KiB Share-SPI backup by default (or reuses an
-  existing verified `--backup`); xHCI peer-symlink topology + VL817 chip ID
-  (`0x38`/`0x35`) + GD25Q20C JEDEC (`C8 40`); live Copy B fallback
-  (`0x28000–0x2FFFF`) CRC-16 + board-tag verification before any erase; hard
-  transport fence restricting all erases and writes strictly to
-  `0x20000–0x27FFF` (VL817 hub `0x00000–0x1FFFF`, fallback `0x28000–0x2FFFF`,
-  chip erase `0xC7`, and soft replug `0xF6` are unaddressable/absent); 4 KiB
-  sector erase + all-`0xFF` read-back; 64 B chunk programming with chunks
-  `1..511` first and chunk `0` last + per-chunk read-back; full post-write
-  byte verification confirming primary PD matches and both VL817 hub and
-  Copy B fallback have 0 byte differences (followed by a full AC power cycle
-  so VL103R reloads from `0x20000`).
-- **mcu flash**: explicit operator confirmation (`FLASH` or `--yes`); offline
-  image validation (size ≤ 129,024 B, Cortex-M0 SP/Reset vectors,
-  `"Inde"`+`0xAF` model marker, `1462:3FA4` descriptor); PDID `0x01205206` in
-  both APROM and LDROM; CONFIG0 LDROM-boot + data-flash layout checks;
-  per-packet 16-bit checksum and packet-number verification; device-reported
-  sum16 cross-check; post-boot version/checksum/PDID and scaler-bridge
-  verification. **One-way**: LDROM cannot read back APROM — archive a
-  known-good APROM binary before upgrading.
+Preview the confirmation cards and progress bars for all subsystems offline (zero USB/HID access) with `make preview` or `cargo run --example ui_preview -- [scaler|hub|mcu|all] [--interactive]`:
 
-Live runs that enter ISP change runtime controller state even when read-only
-(`scaler info` uses a non-intrusive live query by default with no screen
-blanking; `scaler info --isp`, `scaler verify`, and `scaler backup` enter ISP
-mode and briefly blank/reset the screen — ~146 B for `info --isp`, ~2–5 s for
-fast `verify`, ~7.5 min for active-slot `backup`/`verify --full`, or ~18 min
-for full 8 MiB `backup --full`/`verify --full`). Run ISP operations on a clean
-power-cycled target, and power-cycle after long ISP sessions.
+```text
+╭─ Gated Operation · RTD2739 Scaler A/B Flash ──────────────────────────────────────────────────────────────────────╮
+│  Image        FW.021.bin  (56-bank update payload)                                                                │
+│  Payload ID   FW.021  ·  MPG272UX OLED  ·  SDC QMC265AA01-D01                                                     │
+│  SHA-256      4516c7a405c26d9ddde167672cf5fb593196ec39ec164e7911ff6d975e5e535b                                    │
+│  Target       inactive slot (live CA; active slot & bank 0 locked)                                                │
+│  Backup       ./scaler_backup_20261225_094500Z.bin  (will auto-save verified active-slot 56-bank backup first)    │
+│  Runtime      ~19 min (~7.5 min active-slot backup + ~11–12 min flash) · use `systemd-inhibit --what=sleep:idle`  │
+╰───────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+
+╭─ RTD2739 Scaler · A/B Update Complete ────────────────────────────╮
+│  Boot Switch   ✓ confirmed (next target: bank 2, flag 0x01e304)   │
+│  Running FW    ✓ FW.021 confirmed live                            │
+│  Live EDID     ✓ matches baseline                                 │
+│  Backup        ./scaler_backup_20261225_094500Z.bin               │
+│  Next Step     Reset OSD settings and AC power cycle the monitor  │
+╰───────────────────────────────────────────────────────────────────╯
+```
+
+## Safety guarantees
+
+Backups refuse to overwrite existing files, and all HID bridge operations take an advisory `flock` so only one session drives the monitor. Exact register maps, address tables, and test vectors live in `docs/`.
+
+### Scaler (`scaler flash`)
+
+- Validates the payload header for the MSI MPG 272UX OLED panel offline and cross-checks live inactive-slot metadata against bank 0's partition table.
+- Auto-saves a verified active-slot backup and live EDID before erasing (or reuses a verified `--backup`; skippable with `--no-backup`).
+- Hard-blocks writes to bank 0, the active slot, and reserved/NVRAM banks.
+- Erases and programs with per-bank hardware CRC **and** full 64 KiB byte-for-byte read-back, with no automatic retries.
+- Commits the A/B boot flag only after all 56 banks pass, and saves/restores flash write-protection on both success and error paths.
+
+### USB-C hub/PD (`hub flash`)
+
+- Confirms xHCI USB topology, VL817 chip identity, SPI flash JEDEC ID, and a valid live Copy B fallback before any erase.
+- Requires a verified 256 KiB full-chip backup before erasing (auto-saved or reused via `--backup`).
+- Restricts all erases and writes to the primary PD slot (`0x20000–0x27FFF`); VL817 hub firmware and Copy B fallback are unaddressable, and chip-erase/soft-replug commands are not used.
+- Verifies erased sectors are blank, reads back every programmed chunk, and runs a full post-write comparison confirming primary PD matches and hub/fallback regions have zero byte differences.
+
+### Control/lighting MCU (`mcu flash`)
+
+- Validates image size, Cortex-M0 vectors, model marker, and USB descriptor offline before entering LDROM.
+- Verifies device identity and LDROM-boot/data-flash configuration in hardware; never modifies LDROM or CONFIG words.
+- Verifies per-packet and whole-image checksums, then checks post-boot firmware version, checksum, and scaler-bridge communication.
 
 ## Development & AI Disclosure
 
 - **Author & Maintainer**: Joseph Woodruff `<sectoidman@a7m2.me>`
-- **Clean-room implementation**: developed with AI assistance (**Qwen4-Max**
-  and **Gemini Neon**) strictly from the sanitized protocol specifications and
-  test vectors in `docs/`, with no vendor binaries, dumps, or reverse-engineered
-  code exposed to the implementation agents.
-- **Protocol documentation**: AI models were also extensively used by the
-  reverse-engineering team during protocol analysis and documentation to
-  produce `docs/`.
-- **Review & verification**: the maintainer directs architecture, safety gates,
-  code review, and hardware testing on the target monitor.
+- **Clean-room implementation**: developed with AI assistance (**Qwen4-Max** and **Gemini Neon**) strictly from the sanitized protocol specifications and test vectors in `docs/`, with no vendor binaries, dumps, or reverse-engineered code exposed to the implementation agents.
+- **Protocol documentation**: AI models were also extensively used by the reverse-engineering team during protocol analysis and documentation to produce `docs/`.
+- **Review & verification**: the maintainer directs architecture, safety gates, code review, and hardware testing on the target monitor.
 
 ## License
 
 Copyright © 2026 Joseph Woodruff `<sectoidman@a7m2.me>`.
 
-Licensed under the **GNU General Public License v3.0 or later**
-(`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full text.
+Licensed under the **GNU General Public License v3.0 or later** (`GPL-3.0-or-later`). See [LICENSE](LICENSE) for the full text.
