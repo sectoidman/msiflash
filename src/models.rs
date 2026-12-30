@@ -65,7 +65,7 @@ pub const MPG322URX: ModelProfile = ModelProfile {
     scaler_panel: "SDC QMC315AA01-D01",
     model_index: 0xAE,
     table_a_offset: 0x00A62C,
-    hub_monitor_port: None,
+    hub_monitor_port: Some("4"),
     hub_board_tag: b"idh3552_A0______idc0097_ids0021_",
 };
 
