@@ -15,7 +15,7 @@ Export **only** these ten files into a fresh, separate repository or archive:
 - Per-model hardware profiles & offline test vectors:
   - `docs/mpg272urx/profile.md` (MSI MPG 272URX QD-OLED — all 3 chips live-validated)
   - `docs/mpg272urx/test-vectors.json`
-  - `docs/mpg322urx/profile.md` (MSI MPG 322URX QD-OLED — statically validated; live hardware observations pending)
+  - `docs/mpg322urx/profile.md` (MSI MPG 322URX QD-OLED — read-only live-confirmed across all 3 chips; hub identical; scaler/MCU writes & LDROM pending)
   - `docs/mpg322urx/test-vectors.json`
 
 Do **not** include any vendor packages, extracted binaries, dumps, proprietary
@@ -26,9 +26,9 @@ workspace.
 
 | Subsystem | USB IDs | Protocol doc | Live validation status |
 |---|---|---|---|
-| RTD2739 scaler | `1462:3FA4` (IF0, RID `0x05`) | `docs/protocols/rtd2739-isp.md` | `mpg272urx` **end-to-end live-confirmed** (`FW.010` -> `FW.021`); `mpg322urx` static only |
-| VL817 + VL103R USB-C hub/PD | `2109:0817`, `2109:2817`, `2109:8817` | `docs/protocols/vli-vl817-vl103r.md` | `mpg272urx` **end-to-end live-confirmed** (`10.151.6.33` -> `10.151.7.33`); `mpg322urx` identical 256 KiB image, live topology unverified |
-| NUC1261SE4AE control/ALED/UART MCU | `1462:3FA4` (IF0, RID `0x01`) -> `0416:3F00` | `docs/protocols/nuc1261-isp.md` | `mpg272urx` **end-to-end live-confirmed** (`V6.0` -> `V6.1`, 4.9 s); `mpg322urx` static only |
+| RTD2739 scaler | `1462:3FA4` (IF0, RID `0x05`) | `docs/protocols/rtd2739-isp.md` | `mpg272urx` **end-to-end live-confirmed** (`FW.010` -> `FW.021`); `mpg322urx` **read-only live-confirmed** (`GD25Q64C`, `@0x00A62C`, `SR`/`#WP`, `FW.010`/`FW.024`; writes pending) |
+| VL817 + VL103R USB-C hub/PD | `2109:0817`, `2109:2817`, `2109:8817` | `docs/protocols/vli-vl817-vl103r.md` | `mpg272urx` **end-to-end live-confirmed** (`10.151.6.33` -> `10.151.7.33`, both USB3 `0817` & USB2 `2817` direct); `mpg322urx` **read-only live-confirmed** (identical Port 4, VL817 `38/35`, `GD25Q20C`, `HD1`/`HD2`, PD tag) |
+| NUC1261SE4AE control/ALED/UART MCU | `1462:3FA4` (IF0, RID `0x01`) -> `0416:3F00` | `docs/protocols/nuc1261-isp.md` | `mpg272urx` **end-to-end live-confirmed** (`V6.0` -> `V6.1`, 4.9 s); `mpg322urx` **APROM live-confirmed** (`V5.9`, `Board=0x22`, `LDROM=0x15`, `PDID=0x01205206`; LDROM `CONFIG0/1` & writes pending) |
 | Mystic Light rear RGB | `1462:3FA4` (IF0, RID `0x72`) | `docs/protocols/mystic-light-rid72.md` | `mpg272urx` layout 34 (`0x22`) + `GET_FEATURE 0x72` live-confirmed (reference only; upstream OpenRGB `RGBController_MSIMonitor72`) |
 | Ordinary OSD controls | DisplayPort/HDMI DDC/CI; `1462:3FA4` RID `0x11` | Out of scope (`ddcutil` / community tools) | Not tested |
 | Back-panel joystick MCU | N/A | Out of scope (no public firmware distributed) | Not tested |
@@ -72,11 +72,11 @@ physical USB 3.0 companion (`2109:0817`) is exposed in Linux sysfs via
 - **NUC1261 APROM read-out:** Standard NuMicro LDROM (`0416:3F00`) does not
   provide an APROM read-out command; LDROM and `CONFIG0`/`CONFIG1` hold the
   hardware cold-boot LDROM recovery configuration (`CONFIG0 = 0xFFFFFB7E`).
-- **Unverified hardware-lot variables on `mpg322urx`:** While the wire
-  protocols and 56-bank payload geometry match `mpg272urx`, a physical
-  `mpg322urx` unit has not yet been observed to confirm its exact SPI flash
-  JEDEC IDs (second-sourced 8 MiB / 2 Mbit parts are possible), Bank-0 A/B
-  partition table offset (`0x00A62C` can shift across Bank-0 builds),
-  out-of-slot preserved banks, live USB hub topology, factory
-  `CONFIG0`/`CONFIG1`, or live `#WP`/WRSR behavior. See
+- **Remaining unconfirmed hardware items on `mpg322urx`:** Read-only live
+  inspection on a physical `mpg322urx` confirmed identical silicon, JEDEC IDs
+  (`GD25Q64C` / `GD25Q20C`), Bank-0 table offset (`0x00A62C`), `SR`/`#WP`
+  values (`fc/00/20`, `0x109B=0x01`/`0x223B=0x00`), hub Port 4 topology, and
+  `PDID = 0x01205206` / `LDROM = 0x15`. Still unverified live: OS EDID
+  (`0x4DD2`), out-of-slot preserved banks (full 8 MiB dump), `0416:3F00` LDROM
+  `CONFIG0`/`CONFIG1`, and live scaler/MCU write paths. See
   `docs/mpg322urx/profile.md` §5.

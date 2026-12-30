@@ -124,7 +124,13 @@ CRC-16/USB match before accepting any VL103R image.
 ## 5. USB vendor control-transfer protocol
 
 All transfers target the VL817 USB 3.0 Hub device (`2109:0817`, control pipe 0,
-recipient = device, timeout >= 1000 ms). Address encoding for 24-bit SPI
+recipient = device, timeout >= 1000 ms), or the monitor's own VL817 USB 2.0 Hub
+device (`2109:2817`, same vendor control protocol) when the monitor is linked at
+USB 2.0 only (e.g. single-cable USB-C 4-lane DP Alt Mode with no SuperSpeed
+companion). Live verification on `mpg272urx` confirmed byte-for-byte identical
+256 KiB reads and primary-PD (`0x20000–0x27FFF`) erase/program/verify writes
+over `2109:2817` (0 diffs across all 256 KiB on both `2109:2817` and `2109:0817`),
+and live read-only inspection over `2109:2817` succeeded on `mpg322urx`. Address encoding for 24-bit SPI
 address `A` and 8-bit SPI opcode `OP`:
 
 ```text
