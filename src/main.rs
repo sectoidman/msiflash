@@ -40,7 +40,7 @@ enum Cmd {
         #[command(subcommand)]
         cmd: ScalerCmd,
     },
-    /// VL817 + VL103R USB-C hub & PD (256 KiB Share-SPI; PD only; MPG 322URX EXPERIMENTAL)
+    /// VL817 + VL103R USB-C hub & PD (256 KiB Share-SPI; flashes USB-C PD firmware only)
     Hub {
         #[command(subcommand)]
         cmd: HubCmd,

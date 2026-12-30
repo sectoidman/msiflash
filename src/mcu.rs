@@ -335,7 +335,7 @@ fn scaler_probe(io: &mut dyn HidIo) -> io::Result<()> {
 
 /// Send 0xA0 bootloader entry, close the old 1462:3FA4 handle before waiting,
 /// and wait for 0416:3F00 at the same physical USB port to become accessible.
-fn enter_ldrom(mut hid: Hidraw, usb_syspath: Option<&Path>) -> Result<Hidraw> {
+fn enter_ldrom(mut hid: Hidraw, usb_port: Option<&str>) -> Result<Hidraw> {
     let mut pkt = [0u8; 64];
     pkt[0] = 0x01;
     pkt[1] = 0xA0;
@@ -347,7 +347,7 @@ fn enter_ldrom(mut hid: Hidraw, usb_syspath: Option<&Path>) -> Result<Hidraw> {
         LDROM_PID,
         None,
         &[],
-        usb_syspath,
+        usb_port,
         Duration::from_secs(10),
     )?)
 }
@@ -519,7 +519,7 @@ pub fn ldrom_info(serial_opt: Option<&str>, yes: bool) -> Result<()> {
     let pdid_before = parse_b2(&aprom_query(&mut hid, 0xB2)?);
 
     let sp = ui::spinner("Rebooting MCU into LDROM (0416:3f00) & querying config…");
-    let mut ld_hid = enter_ldrom(hid, mon.hidraw.usb_syspath.as_deref())?;
+    let mut ld_hid = enter_ldrom(hid, mon.hidraw.usb_port.as_deref())?;
     let query_res = ldrom_query_and_return(&mut ld_hid);
     drop(ld_hid); // close disconnected LDROM handle before waiting for APROM
     sp.finish();
@@ -531,7 +531,7 @@ pub fn ldrom_info(serial_opt: Option<&str>, yes: bool) -> Result<()> {
         PID,
         Some(IFACE),
         REQUIRED_REPORT_IDS,
-        mon.hidraw.usb_syspath.as_deref(),
+        mon.hidraw.usb_port.as_deref(),
         Duration::from_secs(15),
     )?;
     let b0_after = parse_b0(&aprom_query(&mut mon_hid, 0xB0)?);
@@ -648,9 +648,9 @@ pub fn flash(image_path: &Path, serial_opt: Option<&str>, yes: bool) -> Result<(
                 &rows,
             )?;
             let sp = ui::spinner("Rebooting MCU into LDROM (0416:3f00)…");
-            let ld = enter_ldrom(hid, mon.hidraw.usb_syspath.as_deref())?;
+            let ld = enter_ldrom(hid, mon.hidraw.usb_port.as_deref())?;
             sp.finish();
-            (ld, false, mon.profile, mon.hidraw.usb_syspath)
+            (ld, false, mon.profile, mon.hidraw.usb_port)
         } else if let Ok(ld_dev) = hidraw::find(LDROM_VID, LDROM_PID, None, &[]) {
             let (prof, edid_verified) = models::select_profile_for_ldrom(img_profile)?;
             if img_profile.id != prof.id {
@@ -690,7 +690,7 @@ pub fn flash(image_path: &Path, serial_opt: Option<&str>, yes: bool) -> Result<(
                 "LDROM Recovery · NUC1261 APROM Flash",
                 &rows,
             )?;
-            (Hidraw::open(&ld_dev)?, true, prof, ld_dev.usb_syspath)
+            (Hidraw::open(&ld_dev)?, true, prof, ld_dev.usb_port)
         } else {
             return Err(err(
                 "neither 1462:3fa4 (APROM) nor 0416:3f00 (LDROM recovery) hidraw device found",

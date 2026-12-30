@@ -67,7 +67,7 @@ fn backup_full_with_hid(
     hid: &mut Hidraw,
     profile: &ModelProfile,
     out: &Path,
-) -> Result<(Vec<u8>, Vec<u8>)> {
+) -> Result<(Vec<u8>, Option<Vec<u8>>)> {
     let sidecar_path = util::append_ext(out, ".json");
     let edid_path = util::append_ext(out, ".edid");
     for p in [out, &sidecar_path, &edid_path] {
@@ -139,18 +139,24 @@ fn backup_full_with_hid(
     }
 
     let not_uniform = !(dump.iter().all(|&b| b == 0x00) || dump.iter().all(|&b| b == 0xFF));
+    let edid_available = !edids_before.is_empty();
     let (chosen_edid, edid_offsets) = match_live_edid_in_dump(&dump, &edids_before);
     let edid_before = chosen_edid.as_ref().map(|e| e.raw.clone());
 
     let exit_result = t.exit_isp_nonreset();
     sp2.finish();
     let edid_unchanged = edid_connector_unchanged(profile, chosen_edid.as_ref());
+    let edid_ok = if edid_available {
+        !edid_offsets.is_empty() && edid_unchanged
+    } else {
+        ui::warn("no live EDID exposed by OS — skipping EDID oracle check (proceeding at-risk)");
+        true
+    };
 
     let validated = repeat_error.is_none()
         && repeat_failures.is_empty()
         && not_uniform
-        && !edid_offsets.is_empty()
-        && edid_unchanged;
+        && edid_ok;
 
     let tab_off = profile.table_a_offset;
     let (active_slot, slot_a_fw, slot_b_fw) = match (
@@ -185,10 +191,11 @@ fn backup_full_with_hid(
         "repeat_read_error": repeat_error,
         "isp_exit_ok": exit_result.is_ok(),
         "not_uniform": not_uniform,
+        "edid_available": edid_available,
         "edid_found": !edid_offsets.is_empty(),
         "edid_offsets": edid_offsets.iter().map(|o| format!("{o:#x}")).collect::<Vec<_>>(),
         "edid_sha256": edid_before.as_ref().map(|e| util::sha256_hex(e)),
-        "edid_file": edid_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+        "edid_file": edid_before.as_ref().and_then(|_| edid_path.file_name().map(|n| n.to_string_lossy().into_owned())),
         "live_edid_unchanged": edid_unchanged,
         "scaler_id": [sid.0, sid.1],
         "flash_id": util::hex(&fid),
@@ -210,7 +217,9 @@ fn backup_full_with_hid(
     } else {
         ui::badge_err("repeat-read mismatch/error")
     };
-    let edid_str = if !edid_offsets.is_empty() && edid_unchanged {
+    let edid_str = if !edid_available {
+        ui::badge_warn("skipped — no live EDID exposed by OS (at-risk)")
+    } else if !edid_offsets.is_empty() && edid_unchanged {
         let offs = edid_offsets
             .iter()
             .map(|o| format!("{o:#x}"))
@@ -250,7 +259,7 @@ fn backup_full_with_hid(
     );
     exit_result?;
     if validated {
-        Ok((dump, edid_before.expect("validated requires edid_before")))
+        Ok((dump, edid_before))
     } else {
         Err(err("backup saved but NOT a validated rollback image — see sidecar checks").into())
     }
@@ -264,7 +273,7 @@ fn backup_slot_with_hid(
     hid: &mut Hidraw,
     profile: &ModelProfile,
     out: &Path,
-) -> Result<(SlotRecord, SlotRecord, Vec<u8>)> {
+) -> Result<(SlotRecord, SlotRecord, Option<Vec<u8>>)> {
     let sidecar_path = util::append_ext(out, ".json");
     let edid_path = util::append_ext(out, ".edid");
     for p in [out, &sidecar_path, &edid_path] {
@@ -366,12 +375,19 @@ fn backup_slot_with_hid(
 
     let not_uniform = !(dump.iter().all(|&x| x == 0x00) || dump.iter().all(|&x| x == 0xFF));
     let id_res = validate_scaler_image_for(&dump, profile);
+    let edid_available = !edids_before.is_empty();
     let (chosen_edid, edid_offsets) = match_live_edid_in_dump(&dump, &edids_before);
     let edid_before = chosen_edid.as_ref().map(|e| e.raw.clone());
 
     let exit_result = t.exit_isp_nonreset();
     sp2.finish();
     let edid_unchanged = edid_connector_unchanged(profile, chosen_edid.as_ref());
+    let edid_ok = if edid_available {
+        !edid_offsets.is_empty() && edid_unchanged
+    } else {
+        ui::warn("no live EDID exposed by OS — skipping EDID oracle check (proceeding at-risk)");
+        true
+    };
 
     let validated = crc_error.is_none()
         && crc_failures.is_empty()
@@ -379,8 +395,7 @@ fn backup_slot_with_hid(
         && repeat_failures.is_empty()
         && not_uniform
         && id_res.is_ok()
-        && !edid_offsets.is_empty()
-        && edid_unchanged;
+        && edid_ok;
 
     let fw_version = id_res.as_ref().ok().map(|id| id.fw_version.clone());
     let checks = serde_json::json!({
@@ -398,10 +413,11 @@ fn backup_slot_with_hid(
         "header_valid": id_res.is_ok(),
         "isp_exit_ok": exit_result.is_ok(),
         "not_uniform": not_uniform,
+        "edid_available": edid_available,
         "edid_found": !edid_offsets.is_empty(),
         "edid_offsets": edid_offsets.iter().map(|o| format!("{o:#x}")).collect::<Vec<_>>(),
         "edid_sha256": edid_before.as_ref().map(|e| util::sha256_hex(e)),
-        "edid_file": edid_path.file_name().map(|n| n.to_string_lossy().into_owned()),
+        "edid_file": edid_before.as_ref().and_then(|_| edid_path.file_name().map(|n| n.to_string_lossy().into_owned())),
         "live_edid_unchanged": edid_unchanged,
         "scaler_id": [sid.0, sid.1],
         "flash_id": util::hex(&fid),
@@ -424,7 +440,9 @@ fn backup_slot_with_hid(
     } else {
         ui::badge_err("repeat-read mismatch/error")
     };
-    let edid_str = if !edid_offsets.is_empty() && edid_unchanged {
+    let edid_str = if !edid_available {
+        ui::badge_warn("skipped — no live EDID exposed by OS (at-risk)")
+    } else if !edid_offsets.is_empty() && edid_unchanged {
         let offs = edid_offsets
             .iter()
             .map(|o| format!("{o:#x}"))
@@ -467,7 +485,7 @@ fn backup_slot_with_hid(
     );
     exit_result?;
     if validated {
-        Ok((a, b, edid_before.expect("validated requires edid_before")))
+        Ok((a, b, edid_before))
     } else {
         Err(err("backup saved but NOT a validated rollback image — see sidecar checks").into())
     }
@@ -709,7 +727,7 @@ pub fn info(use_isp: bool, serial_opt: Option<&str>) -> Result<()> {
 fn verify_existing_backup(
     backup_path: &Path,
     profile: &ModelProfile,
-) -> Result<(SlotRecord, SlotRecord, Vec<u8>)> {
+) -> Result<(SlotRecord, SlotRecord, Option<Vec<u8>>)> {
     let backup = fs::read(backup_path)?;
     let sidecar_path = find_companion(backup_path, ".json");
     let sidecar = Sidecar::load(&sidecar_path)?;
@@ -725,18 +743,23 @@ fn verify_existing_backup(
             .into());
         }
     }
-    let edid_path = sidecar
-        .checks
-        .get("edid_file")
-        .and_then(|v| v.as_str())
-        .and_then(|name| backup_path.parent().map(|dir| dir.join(name)))
-        .filter(|p| p.exists())
-        .unwrap_or_else(|| find_companion(backup_path, ".edid"));
-    let baseline_edid = fs::read(&edid_path)
-        .map_err(|_| err(format!("baseline EDID {} missing — refusing to flash", edid_path.display())))?;
-    if sidecar.checks.get("edid_sha256").and_then(|v| v.as_str()) != Some(util::sha256_hex(&baseline_edid).as_str()) {
-        return Err(err("baseline EDID does not match sidecar hash").into());
-    }
+    let baseline_edid = if sidecar.checks.get("edid_available").and_then(|v| v.as_bool()) == Some(false) {
+        None
+    } else {
+        let edid_path = sidecar
+            .checks
+            .get("edid_file")
+            .and_then(|v| v.as_str())
+            .and_then(|name| backup_path.parent().map(|dir| dir.join(name)))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| find_companion(backup_path, ".edid"));
+        let edid = fs::read(&edid_path)
+            .map_err(|_| err(format!("baseline EDID {} missing — refusing to flash", edid_path.display())))?;
+        if sidecar.checks.get("edid_sha256").and_then(|v| v.as_str()) != Some(util::sha256_hex(&edid).as_str()) {
+            return Err(err("baseline EDID does not match sidecar hash").into());
+        }
+        Some(edid)
+    };
     let tab_off = profile.table_a_offset;
     let (a, b) = match backup.len() {
         n if n == FLASH_SIZE as usize => {
@@ -1447,15 +1470,16 @@ pub fn flash(
     }
 
     enum BackupPlan {
-        Existing { path: PathBuf, slots: (SlotRecord, SlotRecord), edid: Vec<u8> },
+        Existing { path: PathBuf, slots: (SlotRecord, SlotRecord), edid: Option<Vec<u8>> },
         AutoSave { path: PathBuf },
         Skip,
     }
+    let inhibit = models::SLEEP_INHIBIT_HINT;
     let (plan, backup_row, runtime_row) = if no_backup {
         (
             BackupPlan::Skip,
             ui::badge_warn("SKIPPED (--no-backup · relying on A/B redundancy only)"),
-            "~11–12 min · run under `systemd-inhibit --what=sleep:idle`".into(),
+            format!("~11–12 min · run under `{inhibit}`"),
         )
     } else {
         match backup_opt {
@@ -1464,25 +1488,26 @@ pub fn flash(
                 (
                     BackupPlan::Existing { path: p.to_path_buf(), slots: (a, b), edid },
                     format!("{}  {}", p.display(), ui::badge_ok("existing verified")),
-                    "~11–12 min · run under `systemd-inhibit --what=sleep:idle`".into(),
+                    format!("~11–12 min · run under `{inhibit}`"),
                 )
             }
             Some(p) => (
                 BackupPlan::AutoSave { path: p.to_path_buf() },
                 format!("{}  (will save verified active-slot 56-bank backup first)", p.display()),
-                "~19 min (~7.5 min active-slot backup + ~11–12 min flash) · use `systemd-inhibit --what=sleep:idle`".into(),
+                format!("~19 min (~7.5 min active-slot backup + ~11–12 min flash) · use `{inhibit}`"),
             ),
             None => {
                 let p = util::default_backup_path("scaler_backup", &[".json", ".edid"]);
                 (
                     BackupPlan::AutoSave { path: p.clone() },
                     format!("{}  (will auto-save verified active-slot 56-bank backup first)", p.display()),
-                    "~19 min (~7.5 min active-slot backup + ~11–12 min flash) · use `systemd-inhibit --what=sleep:idle`".into(),
+                    format!("~19 min (~7.5 min active-slot backup + ~11–12 min flash) · use `{inhibit}`"),
                 )
             }
         }
     };
 
+    let edids_before = models::live_edids_for(mon.profile);
     let mut confirm_rows = vec![
         ("Model", models::format_model_label(mon.profile)),
         ("Image", format!("{}  ({})", ui::bold(image_path.display()), image_src)),
@@ -1500,6 +1525,12 @@ pub fn flash(
         ("Backup", backup_row),
         ("Runtime", runtime_row),
     ];
+    if edids_before.is_empty() {
+        confirm_rows.push((
+            "EDID Oracle",
+            ui::badge_warn("SKIPPED — no live EDID exposed by OS (proceeding at-risk)"),
+        ));
+    }
     if mon.profile.experimental {
         confirm_rows.push((
             "Warning",
@@ -1514,7 +1545,6 @@ pub fn flash(
     )?;
 
     // --- Optional backup + ISP flash + reset -------------------------------
-    let edids_before = models::live_edids_for(mon.profile);
     let mut hid = Hidraw::open(&mon.hidraw)?;
     let (slots_opt, baseline_edid, saved_backup, took_backup) = match plan {
         BackupPlan::Existing { path, slots, edid } => (Some(slots), edid, Some(path), false),
@@ -1523,7 +1553,7 @@ pub fn flash(
             (Some((a, b)), edid, Some(path), true)
         }
         BackupPlan::Skip => {
-            let edid = live_edid(mon.profile)?;
+            let edid = live_edid(mon.profile).ok();
             (None, edid, None, false)
         }
     };
@@ -1555,7 +1585,7 @@ pub fn flash(
         PID,
         Some(IFACE),
         REQUIRED_REPORT_IDS,
-        mon.hidraw.usb_syspath.as_deref(),
+        mon.hidraw.usb_port.as_deref(),
         Duration::from_secs(20),
     )?;
     let (start2, _size2, flag2) = Tunnel::new(&mut hid2).dual_slot_query()?;
@@ -1566,21 +1596,27 @@ pub fn flash(
             "post-boot CA query ({start2}, {flag2:#x}) does not point at the previous active slot — boot switch NOT confirmed"
         )).into());
     }
-    let sp2 = ui::spinner("Waiting for DisplayPort EDID link retrain…");
-    // When multiple identical monitors are connected, verify EVERY matching
-    // connector matches its pre-flash snapshot so the rebooted unit is checked too.
-    let edid_ok = if !edids_before.is_empty() {
-        models::wait_live_edids_for(mon.profile, &edids_before, Duration::from_secs(10))
-            && edids_before.iter().any(|e| e.raw == baseline_edid)
-    } else {
-        models::wait_live_edid_for(mon.profile, &baseline_edid, Duration::from_secs(10)).as_deref()
-            == Some(baseline_edid.as_slice())
-    };
-    sp2.finish();
-    let edid_str = if edid_ok {
-        ui::badge_ok("matches baseline")
-    } else {
-        ui::badge_err("MISMATCH — inspect before further use")
+    let (edid_ok, edid_str) = match &baseline_edid {
+        Some(base) => {
+            let sp2 = ui::spinner("Waiting for DisplayPort EDID link retrain…");
+            // When multiple identical monitors are connected, verify EVERY matching
+            // connector matches its pre-flash snapshot so the rebooted unit is checked too.
+            let ok = if !edids_before.is_empty() {
+                models::wait_live_edids_for(mon.profile, &edids_before, Duration::from_secs(10))
+                    && edids_before.iter().any(|e| e.raw == *base)
+            } else {
+                models::wait_live_edid_for(mon.profile, base, Duration::from_secs(10)).as_deref()
+                    == Some(base.as_slice())
+            };
+            sp2.finish();
+            let s = if ok {
+                ui::badge_ok("matches baseline")
+            } else {
+                ui::badge_err("MISMATCH — inspect before further use")
+            };
+            (ok, s)
+        }
+        None => (true, ui::badge_warn("skipped (no live EDID exposed by OS)")),
     };
     let fw_str = match &running2 {
         Some(r) if r.fw_version == img_id.fw_version => {
@@ -2261,9 +2297,22 @@ mod tests {
         fs::write(util::append_ext(&slot_path, ".json"), serde_json::to_vec(&sc).unwrap()).unwrap();
         let (a, b, got_edid) = verify_existing_backup(&slot_path, &models::MPG272URX).unwrap();
         assert_eq!((a.start_bank, b.start_bank), (2, 58));
-        assert_eq!(got_edid, edid);
+        assert_eq!(got_edid, Some(edid));
         // Cross-model refusal: 272URX backup must be refused for 322URX profile.
         assert!(verify_existing_backup(&slot_path, &models::MPG322URX).is_err());
+
+        // Missing .edid is refused unless sidecar explicitly marks edid_available=false.
+        let _ = fs::remove_file(util::append_ext(&slot_path, ".edid"));
+        assert!(verify_existing_backup(&slot_path, &models::MPG272URX).is_err());
+        let mut sc_no_edid = sc;
+        sc_no_edid.checks["edid_available"] = serde_json::json!(false);
+        fs::write(
+            util::append_ext(&slot_path, ".json"),
+            serde_json::to_vec(&sc_no_edid).unwrap(),
+        )
+        .unwrap();
+        let (_, _, got_none) = verify_existing_backup(&slot_path, &models::MPG272URX).unwrap();
+        assert_eq!(got_none, None);
 
         let _ = fs::remove_dir_all(&tmp);
     }

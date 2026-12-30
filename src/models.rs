@@ -14,6 +14,11 @@ use std::path::Path;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "macos")]
+pub const SLEEP_INHIBIT_HINT: &str = "caffeinate -i";
+#[cfg(not(target_os = "macos"))]
+pub const SLEEP_INHIBIT_HINT: &str = "systemd-inhibit --what=sleep:idle";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelId {
     Mpg272urx,
@@ -35,7 +40,7 @@ pub struct ModelProfile {
     pub table_a_offset: usize,
     /// Expected downstream port of `2109:2817` carrying `1462:3FA4`, or `None`
     /// if any direct downstream port of `2109:2817` is accepted.
-    pub hub_monitor_port: Option<&'static str>,
+    pub hub_monitor_port: Option<u8>,
     pub hub_board_tag: &'static [u8],
 }
 
@@ -50,7 +55,7 @@ pub const MPG272URX: ModelProfile = ModelProfile {
     scaler_panel: "SDC QMC265AA01-D01",
     model_index: 0xAF,
     table_a_offset: 0x00A62C,
-    hub_monitor_port: Some("4"),
+    hub_monitor_port: Some(4),
     hub_board_tag: b"idh3552_A0______idc0097_ids0021_",
 };
 
@@ -65,7 +70,7 @@ pub const MPG322URX: ModelProfile = ModelProfile {
     scaler_panel: "SDC QMC315AA01-D01",
     model_index: 0xAE,
     table_a_offset: 0x00A62C,
-    hub_monitor_port: Some("4"),
+    hub_monitor_port: Some(4),
     hub_board_tag: b"idh3552_A0______idc0097_ids0021_",
 };
 
@@ -112,16 +117,6 @@ pub fn format_model_label(p: &ModelProfile) -> String {
     }
 }
 
-/// Print an upfront experimental banner whenever an unverified profile is active.
-pub fn warn_if_experimental(p: &ModelProfile) {
-    if p.experimental {
-        ui::warn(&format!(
-            "EXPERIMENTAL target: {} ({}) — unverified on live hardware; proceed at your own risk",
-            p.retail_name, p.slug
-        ));
-    }
-}
-
 // ---------------------------------------------------------------------------
 // DRM EDID scanning & cross-check
 // ---------------------------------------------------------------------------
@@ -162,8 +157,61 @@ pub fn all_msi_edids_in(drm_root: &Path) -> Vec<DrmEdid> {
     out
 }
 
+/// Parse MSI EDID hex blobs (`<00ffffffffffff00...>`) from macOS `ioreg` output
+/// (`IOMobileFramebuffer` on Apple Silicon M1–M4 or `IODisplayConnect` on Intel).
+pub fn parse_ioreg_edids(text: &str) -> Vec<DrmEdid> {
+    let mut out = Vec::new();
+    let mut idx = 0usize;
+    for line in text.lines() {
+        if !line.contains("EDID") {
+            continue;
+        }
+        let Some(start) = line.find('<') else { continue };
+        let Some(rel_end) = line[start + 1..].find('>') else { continue };
+        let hex = &line[start + 1..start + 1 + rel_end];
+        let Ok(blob) = util::parse_hex(hex) else { continue };
+        if blob.len() >= 128 && blob[..8] == EDID_HEADER {
+            let mfg = util::le16(&blob[8..10]);
+            let product_code = util::le16(&blob[10..12]);
+            if mfg == 0x6936 && !out.iter().any(|e: &DrmEdid| e.raw == blob) {
+                idx += 1;
+                out.push(DrmEdid {
+                    connector: format!("ioreg-{idx}"),
+                    mfg,
+                    product_code,
+                    raw: blob,
+                });
+            }
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
 pub fn all_msi_edids() -> Vec<DrmEdid> {
     all_msi_edids_in(Path::new("/sys/class/drm"))
+}
+
+#[cfg(target_os = "macos")]
+pub fn all_msi_edids() -> Vec<DrmEdid> {
+    let mut combined = String::new();
+    for class in ["IOMobileFramebuffer", "IODisplayConnect"] {
+        if let Ok(out) = std::process::Command::new("ioreg")
+            .args(["-lw0", "-r", "-c", class])
+            .output()
+        {
+            if out.status.success() {
+                combined.push_str(&String::from_utf8_lossy(&out.stdout));
+                combined.push('\n');
+            }
+        }
+    }
+    parse_ioreg_edids(&combined)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn all_msi_edids() -> Vec<DrmEdid> {
+    Vec::new()
 }
 
 pub fn live_edids_for(profile: &ModelProfile) -> Vec<DrmEdid> {
@@ -280,11 +328,7 @@ pub struct DetectedMonitor {
 }
 
 fn usb_port_label(info: &HidrawInfo) -> String {
-    info.usb_syspath
-        .as_ref()
-        .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "unknown".into())
+    info.usb_port_label()
 }
 
 /// Enumerate every connected `1462:3FA4` IF0 hidraw node and identify it via
@@ -303,7 +347,7 @@ pub fn detect_monitors(query_serial: bool) -> Result<(Vec<DetectedMonitor>, Vec<
         let running = query_running_info(&mut hid).map_err(|e| {
             err(format!(
                 "failed to identify monitor on {} ({e})",
-                info.node.display()
+                info.display_path
             ))
         })?;
         let serial = if need_serial {
@@ -325,7 +369,7 @@ pub fn detect_monitors(query_serial: bool) -> Result<(Vec<DetectedMonitor>, Vec<
             None => {
                 unknown.push(format!(
                     "{} (model_index={:#04x}, panel={:?}, fw=FW.{})",
-                    info.node.display(),
+                    info.display_path,
                     running.model_index,
                     running.panel,
                     running.fw_version
@@ -336,12 +380,8 @@ pub fn detect_monitors(query_serial: bool) -> Result<(Vec<DetectedMonitor>, Vec<
     Ok((supported, unknown))
 }
 
-/// Auto-detect and select the target monitor:
-/// - Applies optional `--serial` filter (erroring if none match).
-/// - If exactly one supported monitor matches, uses it automatically.
-/// - If multiple supported monitors match, prompts the user interactively on a TTY
-///   showing model, serial (`5800130`), FW, hidraw node, and USB port (or refuses
-///   off-TTY instructing to pass `--serial`).
+/// Auto-detect and select the target monitor (filtering by optional `--serial`,
+/// or prompting interactively when multiple supported monitors are attached).
 pub fn select_monitor(explicit_serial: Option<&str>) -> Result<DetectedMonitor> {
     let (mut mons, unknown) = detect_monitors(explicit_serial.is_some())?;
     if let Some(want_sn) = explicit_serial {
@@ -389,10 +429,9 @@ pub fn select_monitor(explicit_serial: Option<&str>) -> Result<DetectedMonitor> 
         _ => prompt_pick_monitor(mons)?,
     };
 
-    warn_if_experimental(chosen.profile);
     if !chosen.edid_matched {
         ui::warn(&format!(
-            "no matching MSI DRM EDID ({:#06x}) visible in /sys/class/drm — proceeding on HID identity",
+            "no matching MSI EDID ({:#06x}) exposed by OS — proceeding on HID identity",
             chosen.profile.edid_product
         ));
     }
@@ -422,7 +461,7 @@ fn prompt_pick_monitor(mut mons: Vec<DetectedMonitor>) -> Result<DetectedMonitor
                     "{}{sn}  ·  FW.{}  ·  {} (usb {})",
                     format_model_label(m.profile),
                     m.running.fw_version,
-                    m.hidraw.node.display(),
+                    m.hidraw.display_path,
                     usb_port_label(&m.hidraw)
                 ),
             )
@@ -503,7 +542,6 @@ pub fn select_profile_for_ldrom(
             (matched[idx - 1], true)
         }
     };
-    warn_if_experimental(chosen);
     Ok((chosen, verified))
 }
 
@@ -554,5 +592,24 @@ mod tests {
         assert!(check_edid_consistency(&MPG322URX, &[e272]).is_err());
         // HID says 272URX, only 322URX EDID connected -> refuse!
         assert!(check_edid_consistency(&MPG272URX, &[e322]).is_err());
+    }
+
+    #[test]
+    fn ioreg_edid_parser_handles_apple_silicon_and_intel_output() {
+        let mut raw_322 = vec![0u8; 128];
+        raw_322[..16].copy_from_slice(
+            &util::parse_hex("00 ff ff ff ff ff ff 00 36 69 d2 4d 01 01 01 01").unwrap(),
+        );
+        let hex_322 = util::hex(&raw_322);
+        let sample = format!(
+            "  |   \"DisplayAttributes\" = {{}}\n\
+             |   \"IODisplayEDID\" = <{hex_322}>\n\
+             |   \"EDID\" = <{hex_322}>\n\
+             |   \"OtherEDID\" = <00ffffffffffff0010ac000001010101{}>\n",
+            "00".repeat(112)
+        );
+        let got = parse_ioreg_edids(&sample);
+        assert_eq!(got.len(), 1); // deduplicated and filtered to MSI 0x6936
+        assert_eq!((got[0].mfg, got[0].product_code, got[0].raw.len()), (0x6936, 0x4DD2, 128));
     }
 }

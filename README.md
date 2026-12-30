@@ -1,11 +1,11 @@
 # msiflash
 
-Linux firmware tool for **MSI MPG QD-OLED** monitors, built as a single static Rust binary.
+Cross-platform (Linux & macOS) firmware tool for **MSI MPG QD-OLED** monitors (single static binary on Linux; native IOKit binary on macOS).
 
 - **MSI MPG 272URX QD-OLED** (`mpg272urx`) — live-verified end-to-end across all three subsystems.
-- **MSI MPG 322URX QD-OLED** (`mpg322urx`) — **EXPERIMENTAL** (statically validated; unverified on live hardware — flash/write operations are enabled at your own risk).
+- **MSI MPG 322URX QD-OLED** (`mpg322urx`) — **EXPERIMENTAL** for `scaler` and `mcu` writes.
 
-Requires the monitor's USB upstream cable connected to your Linux host. Connected monitors are auto-detected non-intrusively (if multiple supported monitors are attached, `msiflash` shows each unit's model, serial number, and USB port and prompts you to choose, or pass `--serial <sn>`). Operations are read-only by default; every flash command requires explicit confirmation (`FLASH` or `--yes`), and cross-model images are always refused.
+Requires the monitor's USB upstream cable connected to your host (USB 3.0 or USB 2.0, including single-cable USB-C DP Alt Mode). Connected monitors are auto-detected non-intrusively (if multiple supported monitors are attached, `msiflash` shows each unit's model, serial number, and USB port and prompts you to choose, or pass `--serial <sn>`). Operations are read-only by default; every flash command requires explicit confirmation (`FLASH` or `--yes`), and cross-model images are always refused.
 
 ## Supported subsystems
 
@@ -17,20 +17,20 @@ Requires the monitor's USB upstream cable connected to your Linux host. Connecte
 
 ## Install
 
-Requires Rust/Cargo, `make`, and static libc (`libc.a`, included in `glibc` on Arch; install `glibc-static` or `libc6-dev` on distros that package it separately).
+Requires Rust/Cargo and `make`. On Linux, building the static binary also requires static libc (`libc.a`, included in `glibc` on Arch; install `glibc-static` or `libc6-dev` on distros that package it separately). On macOS (Apple Silicon & Intel), `make` builds a native binary against Apple's IOKit frameworks with no extra dependencies.
 
 ```sh
-make                   # static binary: target/x86_64-unknown-linux-gnu/release/msiflash
+make                   # Linux: static binary | macOS: target/release/msiflash
 make test              # offline spec-vector + engine tests + clippy
-sudo make install      # installs /usr/local/bin/msiflash + /etc/udev/rules.d/72-msi-mpg272ux.rules
-sudo make uninstall    # removes binary + udev rules
+sudo make install      # installs /usr/local/bin/msiflash (+ udev rules on Linux)
+sudo make uninstall    # removes binary (+ udev rules on Linux)
 ```
 
 On Arch, a `PKGBUILD` is provided (`makepkg -si`). Packagers can override `PREFIX`, `UDEVDIR`, and `DESTDIR` (udev reload is skipped when `DESTDIR` is set). To preview the terminal UI offline without touching hardware, run `make preview`.
 
-### Unprivileged access (udev)
+### Unprivileged access (Linux udev)
 
-`sudo make install` and `makepkg -si` install `udev/72-msi-mpg272ux.rules` automatically. If running the binary without installing, install the rules manually:
+On Linux, `sudo make install` and `makepkg -si` install `udev/72-msi-mpg272ux.rules` automatically (no udev setup is needed on macOS). If running the Linux binary without installing, install the rules manually:
 
 ```sh
 sudo cp udev/72-msi-mpg272ux.rules /etc/udev/rules.d/
@@ -41,8 +41,9 @@ This grants the active seat user (`uaccess`) access to the monitor's HID bridge 
 
 ## Before you flash
 
-- **Connect the USB upstream cable** to your Linux host (DisplayPort/HDMI alone is not sufficient).
-- **Prevent host suspend during scaler operations**: run `scaler backup`, `scaler verify --full`, and `scaler flash` under `systemd-inhibit --what=sleep:idle`.
+- **Connect the USB upstream cable** to your host (DisplayPort/HDMI alone is not sufficient; USB 3.0 and USB 2.0, including single-cable USB-C DP Alt Mode, are both supported).
+- **Prevent host suspend during scaler operations**: run `scaler backup`, `scaler verify --full`, and `scaler flash` under `systemd-inhibit --what=sleep:idle` (Linux) or `caffeinate -i` (macOS).
+- **Live EDID verification**: on Linux EDID is read from `/sys/class/drm/*/edid`; on macOS it is queried via `ioreg`. If your OS/adapter does not expose raw EDID, `scaler backup` and `scaler flash` warn clearly and let you proceed at-risk on hardware bank CRCs and HID identity.
 - **Expect brief screen blanking during scaler ISP operations**: `scaler info --isp`, `scaler verify`, `scaler backup`, and `scaler flash` enter ISP mode and briefly blank/reset the display. Start from a clean power-cycled monitor and power-cycle afterwards (also reset OSD settings after `scaler flash`).
 - **Take one full 8 MiB scaler backup** (`scaler backup --full`, ~18 min) per monitor to archive bank 0, NVRAM/EDID, and factory firmware for worst-case external SPI programmer recovery.
 - **Full AC power cycle after `hub flash`**: remove and restore AC power after a USB-C PD update so the VL103R reloads from the updated primary slot.

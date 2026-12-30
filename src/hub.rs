@@ -276,53 +276,38 @@ pub fn dump_validated(checks: &serde_json::Value) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Topology verification (sysfs)
+// Topology verification (cross-platform nusb bus_id + port_chain)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct UsbDev {
-    syspath: PathBuf,
+#[derive(Clone, Debug)]
+struct UsbNode {
+    index: usize,
     vid: u16,
     pid: u16,
-    devpath: String,
-    busnum: u8,
-    devnum: u8,
+    bus_id: String,
+    port_chain: Vec<u8>,
+    /// Matches `HidrawInfo::usb_port` (canonical sysfs path on Linux, `0x<location_id>` on macOS).
+    port_key: String,
+    #[cfg(not(target_os = "linux"))]
+    device_version: u16,
 }
 
-fn read_usb_dev(p: &Path) -> Option<UsbDev> {
-    let rd16 = |f: &str| {
-        fs::read_to_string(p.join(f))
-            .ok()
-            .and_then(|s| u16::from_str_radix(s.trim(), 16).ok())
-    };
-    let rd8 = |f: &str| {
-        fs::read_to_string(p.join(f))
-            .ok()
-            .and_then(|s| s.trim().parse::<u8>().ok())
-    };
-    let (vid, pid) = (rd16("idVendor")?, rd16("idProduct")?);
-    let devpath = fs::read_to_string(p.join("devpath")).ok()?;
-    Some(UsbDev {
-        syspath: p.to_path_buf(),
-        vid,
-        pid,
-        devpath: devpath.trim().into(),
-        busnum: rd8("busnum").unwrap_or(0),
-        devnum: rd8("devnum").unwrap_or(0),
-    })
+#[cfg(target_os = "linux")]
+fn nusb_port_key(d: &DeviceInfo) -> String {
+    fs::canonicalize(d.sysfs_path())
+        .unwrap_or_else(|_| d.sysfs_path().to_path_buf())
+        .to_string_lossy()
+        .into_owned()
 }
 
-fn usb_devices_in(root: &Path) -> Vec<UsbDev> {
-    let mut out = Vec::new();
-    let Ok(rd) = fs::read_dir(root) else {
-        return out;
-    };
-    for ent in rd.flatten() {
-        if let Some(d) = read_usb_dev(&ent.path()) {
-            out.push(d);
-        }
-    }
-    out
+#[cfg(target_os = "macos")]
+fn nusb_port_key(d: &DeviceInfo) -> String {
+    format!("{:#010x}", d.location_id())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn nusb_port_key(d: &DeviceInfo) -> String {
+    format!("{}:{:?}", d.bus_id(), d.port_chain())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -347,85 +332,112 @@ impl HubLink {
     }
 }
 
-/// The selected monitor's 1462:3FA4 must sit downstream of a VL817 USB2 hub
-/// (2109:2817). Prefers the USB3 companion (2109:0817) resolved via the Linux
-/// kernel sysfs peer symlink `<hub2>/port/peer/device`, and falls back directly
-/// to the monitor's own `2109:2817` when linked at USB 2.0 (no peer symlink;
-/// both reads and primary-PD writes live-validated on 2109:2817).
-fn verify_topology_in(
-    root: &Path,
-    mon_usb_syspath: Option<&Path>,
-    required_port: Option<&str>,
-) -> Result<(UsbDev, String, HubLink)> {
-    let devs = usb_devices_in(root);
-    let want_canon = mon_usb_syspath.and_then(|p| fs::canonicalize(p).ok());
-    let mon = devs
-        .iter()
-        .find(|d| {
-            d.vid == 0x1462
-                && d.pid == 0x3FA4
-                && want_canon
-                    .as_ref()
-                    .is_none_or(|w| fs::canonicalize(&d.syspath).ok().as_ref() == Some(w))
-        })
-        .ok_or_else(|| err("monitor 1462:3fa4 not found on USB"))?;
-    let (parent_dp, port) = mon
-        .devpath
-        .rsplit_once('.')
-        .ok_or_else(|| err("monitor is not behind a hub — unexpected topology"))?;
-    if let Some(req) = required_port {
-        if port != req {
-            return Err(err(format!("monitor is on hub port {port}, expected Port {req}")).into());
-        }
-    }
-    let hub2 = devs
-        .iter()
-        .find(|d| {
-            d.vid == 0x2109
-                && d.pid == 0x2817
-                && d.busnum == mon.busnum
-                && d.devpath == parent_dp
-        })
-        .ok_or_else(|| err("monitor's parent hub is not 2109:2817 — refusing generic VIA access"))?;
-    let peer_link = hub2.syspath.join("port/peer/device");
-    let (target, link) = match fs::canonicalize(&peer_link) {
+/// Resolve the physical USB 3.0 companion (`2109:0817`) for `hub2` (`2109:2817`).
+/// Returns `Ok(Some(node_index))` for USB3 peer, `Ok(None)` when linked at USB 2.0
+/// (falls back directly to `hub2`), or `Err` if a peer link points to a non-0817 device.
+#[cfg(target_os = "linux")]
+fn resolve_usb3_peer(hub2: &UsbNode, nodes: &[UsbNode]) -> Result<Option<usize>> {
+    let peer_link = Path::new(&hub2.port_key).join("port/peer/device");
+    match fs::canonicalize(&peer_link) {
         Ok(peer_path) => {
-            let hub3 = read_usb_dev(&peer_path)
-                .filter(|d| d.vid == 0x2109 && d.pid == 0x0817)
+            let want = peer_path.to_string_lossy();
+            let hub3 = nodes
+                .iter()
+                .find(|d| d.port_key == want.as_ref() && d.vid == 0x2109 && d.pid == 0x0817)
                 .ok_or_else(|| {
                     err(format!(
                         "USB peer at {} is not VL817 USB3 hub 2109:0817",
                         peer_path.display()
                     ))
                 })?;
-            (hub3, HubLink::Usb3Peer)
+            Ok(Some(hub3.index))
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (hub2.clone(), HubLink::Usb2Direct),
-        Err(e) => {
-            return Err(err(format!(
-                "failed to resolve USB3 companion peer at {} ({e})",
-                peer_link.display()
-            ))
-            .into());
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(err(format!(
+            "failed to resolve USB3 companion peer at {} ({e})",
+            peer_link.display()
+        ))
+        .into()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resolve_usb3_peer(hub2: &UsbNode, nodes: &[UsbNode]) -> Result<Option<usize>> {
+    // macOS has no sysfs `port/peer/device` symlink: match `2109:0817` by
+    // device_version + downstream `port_chain[1..]` suffix (or unique `0817`).
+    let suffix = hub2.port_chain.get(1..).unwrap_or(&[]);
+    let cands: Vec<&UsbNode> = nodes
+        .iter()
+        .filter(|d| d.vid == 0x2109 && d.pid == 0x0817 && d.device_version == hub2.device_version)
+        .collect();
+    let by_suffix: Vec<&UsbNode> = cands
+        .iter()
+        .copied()
+        .filter(|d| d.port_chain.get(1..).unwrap_or(&[]) == suffix)
+        .collect();
+    if by_suffix.len() == 1 {
+        return Ok(Some(by_suffix[0].index));
+    }
+    if cands.len() == 1 {
+        return Ok(Some(cands[0].index));
+    }
+    if !cands.is_empty() {
+        ui::warn("multiple 2109:0817 USB3 hubs present — using monitor's own 2109:2817 USB2 hub directly");
+    }
+    Ok(None)
+}
+
+/// Shared cross-platform USB topology check: the selected monitor's `1462:3FA4`
+/// must sit on `required_port` directly under a VL817 USB2 hub (`2109:2817`).
+/// Prefers the USB3 companion (`2109:0817`) when resolved, falling back directly
+/// to the monitor's own `2109:2817` when linked at USB 2.0.
+fn resolve_topology(
+    nodes: &[UsbNode],
+    mon_port_key: Option<&str>,
+    required_port: Option<u8>,
+    peer_resolver: impl Fn(&UsbNode, &[UsbNode]) -> Result<Option<usize>>,
+) -> Result<(usize, u8, HubLink)> {
+    let mon = nodes
+        .iter()
+        .find(|d| {
+            d.vid == 0x1462
+                && d.pid == 0x3FA4
+                && mon_port_key.is_none_or(|k| d.port_key == k)
+        })
+        .ok_or_else(|| err("monitor 1462:3fa4 not found on USB"))?;
+    let (&port, parent_chain) = mon
+        .port_chain
+        .split_last()
+        .filter(|(_, parent)| !parent.is_empty())
+        .ok_or_else(|| err("monitor is not behind a hub — unexpected topology"))?;
+    if let Some(req) = required_port {
+        if port != req {
+            return Err(err(format!("monitor is on hub port {port}, expected Port {req}")).into());
         }
+    }
+    let hub2 = nodes
+        .iter()
+        .find(|d| {
+            d.vid == 0x2109
+                && d.pid == 0x2817
+                && d.bus_id == mon.bus_id
+                && d.port_chain.as_slice() == parent_chain
+        })
+        .ok_or_else(|| err("monitor's parent hub is not 2109:2817 — refusing generic VIA access"))?;
+    let (target_idx, link) = match peer_resolver(hub2, nodes)? {
+        Some(idx) => (idx, HubLink::Usb3Peer),
+        None => (hub2.index, HubLink::Usb2Direct),
     };
-    if !devs.iter().any(|d| {
+    if !nodes.iter().any(|d| {
         d.vid == 0x2109
             && d.pid == 0x8817
-            && d.busnum == hub2.busnum
-            && d.devpath.starts_with(&format!("{parent_dp}."))
+            && d.bus_id == hub2.bus_id
+            && d.port_chain.len() == parent_chain.len() + 1
+            && d.port_chain.starts_with(parent_chain)
     }) {
         ui::warn("billboard 2109:8817 not found on companion hub (topology partially confirmed)");
     }
-    Ok((target, port.to_string(), link))
-}
-
-fn verify_topology_for(mon: &DetectedMonitor) -> Result<(UsbDev, String, HubLink)> {
-    verify_topology_in(
-        Path::new("/sys/bus/usb/devices"),
-        mon.hidraw.usb_syspath.as_deref(),
-        mon.profile.hub_monitor_port,
-    )
+    Ok((target_idx, port, link))
 }
 
 // ---------------------------------------------------------------------------
@@ -484,13 +496,31 @@ pub struct Hub<T: HubIo = nusb::Device> {
 }
 
 impl Hub<nusb::Device> {
-    pub fn open_for(mon: &DetectedMonitor) -> Result<(Hub<nusb::Device>, String, HubLink)> {
-        let (target, port, link) = verify_topology_for(mon)?;
-        let di: DeviceInfo = nusb::list_devices()
-            .wait()?
-            .find(|d| d.busnum() == target.busnum && d.device_address() == target.devnum)
-            .ok_or_else(|| err("VL817 USB hub device disappeared"))?;
-        let hub = Hub { io: di.open().wait()? };
+    pub fn open_for(mon: &DetectedMonitor) -> Result<(Hub<nusb::Device>, u8, HubLink)> {
+        let devices: Vec<DeviceInfo> = nusb::list_devices().wait()?.collect();
+        let nodes: Vec<UsbNode> = devices
+            .iter()
+            .enumerate()
+            .map(|(index, d)| UsbNode {
+                index,
+                vid: d.vendor_id(),
+                pid: d.product_id(),
+                bus_id: d.bus_id().to_string(),
+                port_chain: d.port_chain().to_vec(),
+                port_key: nusb_port_key(d),
+                #[cfg(not(target_os = "linux"))]
+                device_version: d.device_version(),
+            })
+            .collect();
+        let (target_idx, port, link) = resolve_topology(
+            &nodes,
+            mon.hidraw.usb_port.as_deref(),
+            mon.profile.hub_monitor_port,
+            resolve_usb3_peer,
+        )?;
+        let hub = Hub {
+            io: devices[target_idx].open().wait()?,
+        };
         hub.verify_chip_id()?;
         Ok((hub, port, link))
     }
@@ -655,7 +685,7 @@ fn fmt_quad(v: u32) -> String {
 fn backup_with_hub<T: HubIo>(
     hub: &Hub<T>,
     profile: &ModelProfile,
-    port: &str,
+    port: u8,
     link: HubLink,
     out: &Path,
 ) -> Result<(Vec<u8>, Sidecar)> {
@@ -695,7 +725,7 @@ fn backup_with_hub<T: HubIo>(
     ui::card(
         "VL817 + VL103R · Share-SPI Backup",
         &[
-            ("Model", models::format_model_label(profile)),
+            ("Model", profile.retail_name.to_string()),
             ("Topology", format!("1462:3fa4 on 2109:2817 Port {port}  ·  {}", link.label())),
             ("Output", ui::bold(out.display())),
             ("Sidecar", sidecar_path.display().to_string()),
@@ -725,7 +755,7 @@ pub fn backup(out: Option<&Path>, serial_opt: Option<&str>) -> Result<()> {
     let sp = ui::spinner("Verifying VL817 USB topology…");
     let (hub, port, link) = Hub::open_for(&mon)?;
     sp.finish();
-    backup_with_hub(&hub, mon.profile, &port, link, &out)?;
+    backup_with_hub(&hub, mon.profile, port, link, &out)?;
     Ok(())
 }
 
@@ -754,7 +784,7 @@ pub fn info(serial_opt: Option<&str>) -> Result<()> {
 
     let crc_badge = |ok: bool| if ok { ui::badge_ok("CRC") } else { ui::badge_err("CRC") };
     let mut rows = vec![
-        ("Model", models::format_model_label(mon.profile)),
+        ("Model", mon.profile.retail_name.to_string()),
         ("Topology", format!("1462:3fa4 on 2109:2817 Port {port}  ·  {}", link.label())),
         ("Chip ID", format!("0xF88E={id_e:#04x}  0xF88F={id_f:#04x}  {}", ui::dim("(VL817)"))),
         ("SPI Flash", format!("JEDEC {}  {}  RDSR={rdsr:#04x}", ui::hex_spaced(&jedec), ui::dim("(GD25Q20C)"))),
@@ -799,15 +829,11 @@ pub fn info(serial_opt: Option<&str>) -> Result<()> {
 pub fn check_image(path: &Path) -> Result<()> {
     let raw = fs::read(path)?;
     let (payload, p, src) = load_pd_payload_for(&raw, BOARD_TAG)?;
-    let model_row = format!(
-        "MSI MPG 272URX QD-OLED  /  MSI MPG 322URX QD-OLED {}",
-        ui::badge_warn("EXPERIMENTAL")
-    );
     ui::card(
         "VL103R · PD Image Validation",
         &[
             ("File", ui::bold(path.display())),
-            ("Target Model", model_row),
+            ("Target Model", "MSI MPG 272URX QD-OLED  /  MSI MPG 322URX QD-OLED".into()),
             ("Source", src),
             ("Payload", format!("{} bytes (32 KiB)", ui::commas(payload.len()))),
             ("Version", ui::accent(fmt_quad(p.fwver))),
@@ -996,33 +1022,26 @@ pub fn flash_pd(
         }
     };
 
-    let mut confirm_rows = vec![
-        ("Model", models::format_model_label(mon.profile)),
-        ("Image", format!("{}  ({})", ui::bold(image_path.display()), src)),
-        ("Payload", format!("{}  ·  CRC {:#06x}  {}", ui::accent(fmt_quad(meta.fwver)), meta.crc_calc, ui::badge_ok("valid"))),
-        ("SHA-256", payload_sha),
-        ("Target", "0x20000..0x27FFF primary PD slot ONLY (VL817 hub & Copy B fallback untouched)".into()),
-        ("Backup", backup_row),
-        ("Reload", "Full AC power cycle required afterwards (no USB soft replug 0xF6)".into()),
-    ];
-    if mon.profile.experimental {
-        confirm_rows.push((
-            "Warning",
-            ui::badge_warn("EXPERIMENTAL model — unverified on live hardware; proceed at your own risk"),
-        ));
-    }
     ui::confirm_card(
         yes,
         "FLASH",
         "Gated Operation · VL103R USB-C PD Flash",
-        &confirm_rows,
+        &[
+            ("Model", mon.profile.retail_name.to_string()),
+            ("Image", format!("{}  ({})", ui::bold(image_path.display()), src)),
+            ("Payload", format!("{}  ·  CRC {:#06x}  {}", ui::accent(fmt_quad(meta.fwver)), meta.crc_calc, ui::badge_ok("valid"))),
+            ("SHA-256", payload_sha),
+            ("Target", "0x20000..0x27FFF primary PD slot ONLY (VL817 hub & Copy B fallback untouched)".into()),
+            ("Backup", backup_row),
+            ("Reload", "Full AC power cycle required afterwards (no USB soft replug 0xF6)".into()),
+        ],
     )?;
 
     let sp_open = ui::spinner("Verifying VL817 USB topology & chip ID…");
     let (hub, port, link) = Hub::open_for(&mon)?;
     sp_open.finish();
     if take_backup {
-        backup_with_hub(&hub, mon.profile, &port, link, &backup_path)?;
+        backup_with_hub(&hub, mon.profile, port, link, &backup_path)?;
     }
     let out = match flash_pd_session(&hub, &payload, &PdWriteAuth(())) {
         Ok(v) => v,
@@ -1044,7 +1063,7 @@ pub fn flash_pd(
     ui::card(
         "VL103R · USB-C PD Flash Complete",
         &[
-            ("Model", models::format_model_label(mon.profile)),
+            ("Model", mon.profile.retail_name.to_string()),
             ("Topology", format!("1462:3fa4 on 2109:2817 Port {port}  ·  {}", link.label())),
             ("Primary PD", format!("{prev}  ->  {}", ui::accent(fmt_quad(out.new_primary.fwver)))),
             ("CRC-16/USB", format!("{:#06x}  {}", out.new_primary.crc_calc, ui::badge_ok("verified byte-for-byte"))),
@@ -1060,54 +1079,103 @@ pub fn flash_pd(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
     use std::os::unix::fs::symlink;
 
-    fn mk_usb(root: &Path, name: &str, vid: &str, pid: &str, bus: u8, dev: u8, dp: &str) -> PathBuf {
-        let d = root.join(name);
-        fs::create_dir_all(&d).unwrap();
-        fs::write(d.join("idVendor"), format!("{vid}\n")).unwrap();
-        fs::write(d.join("idProduct"), format!("{pid}\n")).unwrap();
-        fs::write(d.join("busnum"), format!("{bus}\n")).unwrap();
-        fs::write(d.join("devnum"), format!("{dev}\n")).unwrap();
-        fs::write(d.join("devpath"), format!("{dp}\n")).unwrap();
-        d
+    fn mk_node(index: usize, vid: u16, pid: u16, bus: &str, chain: &[u8], key: &str) -> UsbNode {
+        UsbNode {
+            index,
+            vid,
+            pid,
+            bus_id: bus.into(),
+            port_chain: chain.to_vec(),
+            port_key: key.into(),
+            #[cfg(not(target_os = "linux"))]
+            device_version: 0x0833,
+        }
     }
 
     #[test]
-    fn xhci_peer_symlink_pairs_differing_root_ports() {
-        let tmp = std::env::temp_dir().join(format!("msiflash-usb-topo-{}", std::process::id()));
+    fn nusb_topology_pairs_xhci_peers_pins_monitors_and_falls_back_to_usb2() {
+        // Real xHCI layout: USB2 hub bus 001 [2, 1] <-> USB3 hub bus 002 [9, 1],
+        // plus an unrelated third-party VIA USB3 hub at bus 002 [2, 1] that must NOT match.
+        let nodes = vec![
+            mk_node(0, 0x2109, 0x2817, "001", &[2, 1], "hub2-a"),
+            mk_node(1, 0x2109, 0x0817, "002", &[9, 1], "hub3-a"),
+            mk_node(2, 0x1462, 0x3FA4, "001", &[2, 1, 4], "mon-a"),
+            mk_node(3, 0x2109, 0x8817, "001", &[2, 1, 5], "bb-a"),
+            mk_node(4, 0x2109, 0x0817, "002", &[2, 1], "hub3-unrelated"),
+            // Second monitor on a different port
+            mk_node(5, 0x2109, 0x2817, "001", &[3, 1], "hub2-b"),
+            mk_node(6, 0x2109, 0x0817, "002", &[4, 1], "hub3-b"),
+            mk_node(7, 0x1462, 0x3FA4, "001", &[3, 1, 2], "mon-b"),
+        ];
+        let peer = |h2: &UsbNode, _: &[UsbNode]| -> Result<Option<usize>> {
+            match h2.port_key.as_str() {
+                "hub2-a" => Ok(Some(1)),
+                "hub2-b" => Ok(Some(6)),
+                _ => Ok(None),
+            }
+        };
+
+        let (idx, port, link) = resolve_topology(&nodes, Some("mon-a"), Some(4), peer).unwrap();
+        assert_eq!((idx, port, link), (1, 4, HubLink::Usb3Peer));
+
+        // Pinning mon-b enforces port 4 when required, and resolves hub3-b when port is relaxed
+        assert!(resolve_topology(&nodes, Some("mon-b"), Some(4), peer).is_err());
+        let (idx2, port2, link2) = resolve_topology(&nodes, Some("mon-b"), None, peer).unwrap();
+        assert_eq!((idx2, port2, link2), (6, 2, HubLink::Usb3Peer));
+
+        // No USB3 peer -> falls back to the monitor's own 2109:2817 (index 0), never index 4
+        let (idx_u2, port_u2, link_u2) =
+            resolve_topology(&nodes, Some("mon-a"), Some(4), |_, _| Ok(None)).unwrap();
+        assert_eq!((idx_u2, port_u2, link_u2), (0, 4, HubLink::Usb2Direct));
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn macos_usb3_peer_matches_unique_and_falls_back_when_ambiguous() {
+        let single_usb3 = vec![
+            mk_node(0, 0x2109, 0x2817, "01", &[2, 1], "0x01210000"),
+            mk_node(1, 0x2109, 0x0817, "02", &[9, 1], "0x02910000"),
+        ];
+        assert_eq!(resolve_usb3_peer(&single_usb3[0], &single_usb3).unwrap(), Some(1));
+        let ambiguous = vec![
+            mk_node(0, 0x2109, 0x2817, "01", &[2, 1], "0x01210000"),
+            mk_node(1, 0x2109, 0x0817, "02", &[9, 1], "0x02910000"),
+            mk_node(2, 0x2109, 0x0817, "02", &[4, 1], "0x02410000"),
+        ];
+        assert_eq!(resolve_usb3_peer(&ambiguous[0], &ambiguous).unwrap(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sysfs_peer_symlink_validates_and_refuses_bogus_peer() {
+        let tmp = std::env::temp_dir().join(format!("msiflash-usb-peer-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp).unwrap();
-        // Model real xHCI layout: USB2 hub 1-2.1 (devpath 2.1) <-> USB3 hub 2-9.1 (devpath 9.1)
-        let hub2 = mk_usb(&tmp, "1-2.1", "2109", "2817", 1, 32, "2.1");
-        let hub3 = mk_usb(&tmp, "2-9.1", "2109", "0817", 2, 38, "9.1");
-        mk_usb(&tmp, "1-2.1.4", "1462", "3fa4", 1, 43, "2.1.4");
-        mk_usb(&tmp, "1-2.1.5", "2109", "8817", 1, 35, "2.1.5");
-        // An unrelated third-party VIA USB3 hub with matching devpath 2.1 must NOT be chosen
-        mk_usb(&tmp, "2-2.1", "2109", "0817", 2, 99, "2.1");
+        let hub2 = tmp.join("1-2.1");
+        let hub3 = tmp.join("2-9.1");
+        let bogus = tmp.join("2-9.9");
         fs::create_dir_all(hub2.join("port/peer")).unwrap();
+        fs::create_dir_all(&hub3).unwrap();
+        fs::create_dir_all(&bogus).unwrap();
         symlink(&hub3, hub2.join("port/peer/device")).unwrap();
 
-        let (got, port, link) = verify_topology_in(&tmp, None, Some("4")).unwrap();
-        assert_eq!((got.busnum, got.devnum, got.devpath.as_str(), port.as_str(), link), (2, 38, "9.1", "4", HubLink::Usb3Peer));
-        // Also test pinning a specific 1462:3FA4 sysfs path with relaxed port
-        let mon2 = mk_usb(&tmp, "1-3.1.2", "1462", "3fa4", 1, 55, "3.1.2");
-        let hub2b = mk_usb(&tmp, "1-3.1", "2109", "2817", 1, 50, "3.1");
-        let hub3b = mk_usb(&tmp, "2-4.1", "2109", "0817", 2, 51, "4.1");
-        fs::create_dir_all(hub2b.join("port/peer")).unwrap();
-        symlink(&hub3b, hub2b.join("port/peer/device")).unwrap();
-        assert!(verify_topology_in(&tmp, Some(&mon2), Some("4")).is_err());
-        let (got2, port2, link2) = verify_topology_in(&tmp, Some(&mon2), None).unwrap();
-        assert_eq!((got2.busnum, got2.devnum, port2.as_str(), link2), (2, 51, "2", HubLink::Usb3Peer));
+        let h2_key = fs::canonicalize(&hub2).unwrap().to_string_lossy().into_owned();
+        let h3_key = fs::canonicalize(&hub3).unwrap().to_string_lossy().into_owned();
+        let nodes = vec![
+            mk_node(0, 0x2109, 0x2817, "001", &[2, 1], &h2_key),
+            mk_node(1, 0x2109, 0x0817, "002", &[9, 1], &h3_key),
+        ];
+        assert_eq!(resolve_usb3_peer(&nodes[0], &nodes).unwrap(), Some(1));
 
-        // Removing the peer symlink falls back to the monitor's own 2109:2817 USB2 hub
-        // (never an unrelated 0817), while a peer pointing to a non-0817 device is refused.
+        // Missing peer symlink -> USB2 fallback (Ok(None))
         fs::remove_file(hub2.join("port/peer/device")).unwrap();
-        let (got_u2, port_u2, link_u2) = verify_topology_in(&tmp, None, Some("4")).unwrap();
-        assert_eq!((got_u2.busnum, got_u2.devnum, got_u2.vid, got_u2.pid, port_u2.as_str(), link_u2), (1, 32, 0x2109, 0x2817, "4", HubLink::Usb2Direct));
-        let bogus = mk_usb(&tmp, "2-9.9", "1234", "5678", 2, 99, "9.9");
+        assert_eq!(resolve_usb3_peer(&nodes[0], &nodes).unwrap(), None);
+
+        // Peer symlink pointing to non-0817 device -> Err
         symlink(&bogus, hub2.join("port/peer/device")).unwrap();
-        assert!(verify_topology_in(&tmp, None, Some("4")).is_err());
+        assert!(resolve_usb3_peer(&nodes[0], &nodes).is_err());
         let _ = fs::remove_dir_all(&tmp);
     }
 
