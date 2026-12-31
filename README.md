@@ -20,10 +20,10 @@ Requires the monitor's USB upstream cable connected to your host (USB 3.0 or USB
 Requires Rust/Cargo and `make`. On Linux, building the static binary also requires static libc (`libc.a`, included in `glibc` on Arch; install `glibc-static` or `libc6-dev` on distros that package it separately). On macOS (Apple Silicon & Intel), `make` builds a native binary against Apple's IOKit frameworks with no extra dependencies.
 
 ```sh
-make                   # Linux: static binary | macOS: target/release/msiflash
+make                   # builds binary + bash/zsh/fish completions in target/completions/
 make test              # offline spec-vector + engine tests + clippy
-sudo make install      # installs /usr/local/bin/msiflash (+ udev rules on Linux)
-sudo make uninstall    # removes binary (+ udev rules on Linux)
+sudo make install      # installs binary, shell completions (+ udev rules on Linux)
+sudo make uninstall    # removes binary, shell completions (+ udev rules on Linux)
 ```
 
 On Arch, a `PKGBUILD` is provided (`makepkg -si`). Packagers can override `PREFIX`, `UDEVDIR`, and `DESTDIR` (udev reload is skipped when `DESTDIR` is set). To preview the terminal UI offline without touching hardware, run `make preview`.

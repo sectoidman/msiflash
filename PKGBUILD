@@ -22,6 +22,8 @@ build() {
     RUSTFLAGS="-C target-feature=+crt-static" \
         cargo build --frozen --release --target "${CARCH}-unknown-linux-gnu" \
         --manifest-path "${startdir}/Cargo.toml"
+    cargo run --frozen --quiet --example gen_completions \
+        --manifest-path "${startdir}/Cargo.toml" -- "${srcdir}/completions"
 }
 
 check() {
@@ -33,6 +35,12 @@ check() {
 package() {
     install -Dm755 "${srcdir}/target/${CARCH}-unknown-linux-gnu/release/${pkgname}" \
         "${pkgdir}/usr/bin/${pkgname}"
+    install -Dm644 "${srcdir}/completions/msiflash.bash" \
+        "${pkgdir}/usr/share/bash-completion/completions/${pkgname}"
+    install -Dm644 "${srcdir}/completions/_msiflash" \
+        "${pkgdir}/usr/share/zsh/site-functions/_${pkgname}"
+    install -Dm644 "${srcdir}/completions/msiflash.fish" \
+        "${pkgdir}/usr/share/fish/vendor_completions.d/${pkgname}.fish"
     install -Dm644 "${startdir}/udev/72-msi-mpg272ux.rules" \
         "${pkgdir}/usr/lib/udev/rules.d/72-msi-mpg272ux.rules"
     install -Dm644 "${startdir}/README.md" \

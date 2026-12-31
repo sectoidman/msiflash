@@ -2,6 +2,7 @@
 //! (MPG 272URX QD-OLED and experimental MPG 322URX QD-OLED).
 //! Implemented from the clean-room protocol documentation in docs/.
 
+pub mod cli;
 pub mod hidraw;
 pub mod hub;
 pub mod mcu;
