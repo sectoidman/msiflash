@@ -19,15 +19,14 @@ pub struct DeviceTarget {
 #[derive(Parser)]
 #[command(
     name = "msiflash",
-    about = "Firmware tool for MSI MPG QD-OLED monitors (MPG 272URX; MPG 322URX EXPERIMENTAL)",
+    about = "Firmware tool for MSI MPG QD-OLED monitors (MPG 272URX and MPG 322URX)",
     long_about = "Firmware backup, inspection, validation, and gated flashing for MSI MPG QD-OLED\n\
         monitors.\n\n\
         Supported models (auto-detected on USB; prompts if multiple are connected):\n  \
         - MSI MPG 272URX QD-OLED (live-verified on hardware)\n  \
         - MSI MPG 322URX QD-OLED [EXPERIMENTAL]\n    \
-          WARNING: MPG 322URX support is EXPERIMENTAL and unverified on live hardware.\n    \
-          Flash/write operations on MPG 322URX are enabled at your own risk; cross-model\n    \
-          images are still refused.",
+          WARNING: MPG 322URX write support is EXPERIMENTAL and unverified on live hardware.\n    \
+          Flash/write operations on MPG 322URX are enabled at your own risk.",
     version
 )]
 pub struct Cli {

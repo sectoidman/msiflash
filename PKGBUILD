@@ -2,7 +2,7 @@
 pkgname=msiflash
 pkgver=0.4.0
 pkgrel=1
-pkgdesc="Linux firmware tool for MSI MPG QD-OLED monitors (MPG 272URX; MPG 322URX EXPERIMENTAL)"
+pkgdesc="Linux firmware tool for MSI MPG QD-OLED monitors (MPG 272URX and MPG 322URX)"
 arch=('x86_64')
 license=('GPL-3.0-or-later')
 depends=()
