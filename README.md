@@ -3,7 +3,7 @@
 Cross-platform (Linux & macOS) firmware tool for **MSI MPG QD-OLED** monitors (single static binary on Linux; native IOKit binary on macOS).
 
 - **MSI MPG 272URX QD-OLED** (`mpg272urx`) — live-verified end-to-end across all three subsystems.
-- **MSI MPG 322URX QD-OLED** (`mpg322urx`) — **EXPERIMENTAL** for `scaler` and `mcu` writes.
+- **MSI MPG 322URX QD-OLED** (`mpg322urx`) — **EXPERIMENTAL** for `scaler` and `mcu` writes - untested but ~95% confidence level that it is the same as the 272. All else verified end-to-end. (I don't own that monitor to confirm myself, credit to GeorgePDrizex8 for running tests).
 
 Requires the monitor's USB upstream cable connected to your host (USB 3.0 or USB 2.0, including single-cable USB-C DP Alt Mode). Connected monitors are auto-detected non-intrusively (if multiple supported monitors are attached, `msiflash` shows each unit's model, serial number, and USB port and prompts you to choose, or pass `--serial <sn>`). Operations are read-only by default; every flash command requires explicit confirmation (`FLASH` or `--yes`), and cross-model images are always refused.
 
@@ -26,7 +26,7 @@ sudo make install      # installs binary, shell completions (+ udev rules on Lin
 sudo make uninstall    # removes binary, shell completions (+ udev rules on Linux)
 ```
 
-On Arch, a `PKGBUILD` is provided (`makepkg -si`). Packagers can override `PREFIX`, `UDEVDIR`, and `DESTDIR` (udev reload is skipped when `DESTDIR` is set). To preview the terminal UI offline without touching hardware, run `make preview`.
+On Arch, a `PKGBUILD` is provided (`makepkg -si`). Packagers can override `PREFIX`, `UDEVDIR`, and `DESTDIR` (udev reload is skipped when `DESTDIR` is set). To preview the terminal UI offline without touching hardware, run `make preview`. See [CHANGELOG.md](CHANGELOG.md) for release history.
 
 ### Unprivileged access (Linux udev)
 
@@ -77,7 +77,7 @@ msiflash hub flash hub_backup.bin --backup hub_backup.bin
 msiflash mcu flash MPG272URX_UART_ALED_M22_V6_1.bin
 ```
 
-Additional read-only commands: `scaler info --isp` (both A/B slots, live protection/SR & `#WP` registers), `scaler verify <image> [--full]` (fast hardware CRC ~2–5 s or byte-for-byte), `hub backup`, and `mcu ldrom-info` (gated read-only LDROM probe; reboots MCU briefly, no flash writes). Pass `--serial <sn>` (shown by `scaler info`) to target a specific unit non-interactively when multiple monitors are attached. For `scaler flash`, pass `--from-slot a|b` when rolling back from an 8 MiB dump, or `--no-backup` to skip the pre-flash backup and rely on A/B redundancy (still verifies the live bank-0 partition table and EDID).
+Additional read-only commands: `scaler info --isp` (both A/B slots, live protection/SR & `#WP` registers), `scaler verify <image> [--full]` (fast hardware CRC ~2–5 s or byte-for-byte), `hub backup`, and `mcu ldrom-info` (gated read-only LDROM probe; reboots MCU briefly, no flash writes). Pass `--serial <sn>` (shown by `scaler info`) to any online command to target a specific unit non-interactively when multiple monitors are attached. For `scaler flash`, pass `--from-slot a|b` when rolling back from an 8 MiB dump, or `--no-backup` to skip the pre-flash backup and rely on A/B redundancy (still verifies the live bank-0 partition table and EDID).
 
 <details>
 <summary>Example flash output (scaler, USB-C PD, and MCU)</summary>
@@ -86,6 +86,7 @@ Additional read-only commands: `scaler info --isp` (both A/B slots, live protect
 $ systemd-inhibit --what=sleep:idle msiflash scaler flash FW.021.bin
 
 ╭─ Gated Operation · RTD2739 Scaler A/B Flash ──────────────────────────────────────────────────────────────────────╮
+│  Model        MSI MPG 272URX QD-OLED                                                                              │
 │  Image        FW.021.bin  (56-bank update payload)                                                                │
 │  Payload ID   FW.021  ·  MPG272UX OLED  ·  SDC QMC265AA01-D01                                                     │
 │  SHA-256      4516c7a405c26d9ddde167672cf5fb593196ec39ec164e7911ff6d975e5e535b                                    │
@@ -97,6 +98,7 @@ $ systemd-inhibit --what=sleep:idle msiflash scaler flash FW.021.bin
   ▸ Target Slot B (banks 58..113, flag 0x01f304)  ·  saved SR fc/00/20
 
 ╭─ RTD2739 Scaler · A/B Update Complete ────────────────────────────╮
+│  Model         MSI MPG 272URX QD-OLED                             │
 │  Boot Switch   ✓ confirmed (next target: bank 2, flag 0x01e304)   │
 │  Running FW    ✓ FW.021 confirmed live                            │
 │  Live EDID     ✓ matches baseline                                 │
@@ -109,6 +111,7 @@ $ systemd-inhibit --what=sleep:idle msiflash scaler flash FW.021.bin
 $ msiflash hub flash pd_0721.bin
 
 ╭─ Gated Operation · VL103R USB-C PD Flash ─────────────────────────────────────────────────────────╮
+│  Model        MSI MPG 272URX QD-OLED                                                              │
 │  Image        pd_0721.bin  (32 KiB PD slice @0x20000 from 256 KiB image)                          │
 │  Payload      10.151.7.33  ·  CRC 0x3211  ✓ valid                                                 │
 │  SHA-256      9a1c3f88d2e1b4076e95b7a0c12d84f019a2e8c7f3b5a60d1e2f3a4b5c6d7e8f                    │
@@ -119,6 +122,8 @@ $ msiflash hub flash pd_0721.bin
   Type FLASH to confirm: FLASH
 
 ╭─ VL103R · USB-C PD Flash Complete ──────────────────────────────────────────────────────────╮
+│  Model         MSI MPG 272URX QD-OLED                                                       │
+│  Topology      1462:3fa4 on 2109:2817 Port 4  ·  VL817 USB3 peer OK                         │
 │  Primary PD    10.151.6.33  ->  10.151.7.33                                                 │
 │  CRC-16/USB    0x3211  ✓ verified byte-for-byte                                             │
 │  VL817 Hub     ✓ 0x00000..0x1FFFF unchanged (0 byte diffs)                                  │
@@ -131,20 +136,24 @@ $ msiflash hub flash pd_0721.bin
 ```text
 $ msiflash mcu flash MPG272URX_UART_ALED_M22_V6_1.bin
 
-╭─ Gated Operation · NUC1261SE4AE APROM Flash ────────────────────────────────────╮
-│  Image        MPG272URX_UART_ALED_M22_V6_1.bin  (53,248 bytes)                  │
-│  SHA-256      7c4e91f0a8b3d25e1094c6f8a2b1d0e9f7c6a5b4d3e2f1a0b9c8d7e6f5a4b3c2  │
-│  Sum16        0x0594                                                            │
-│  Mode         APROM-only (LDROM & CONFIG0/1 never modified)                     │
-│  Warning      One-way flash — LDROM cannot read back APROM                      │
-╰─────────────────────────────────────────────────────────────────────────────────╯
+╭─ Gated Operation · NUC1261 APROM Flash ────────────────────────────────────────────────╮
+│  Model            MSI MPG 272URX QD-OLED                                               │
+│  Image            MPG272URX_UART_ALED_M22_V6_1.bin  (63,928 bytes)                     │
+│  SHA-256          7c4e91f0a8b3d25e1094c6f8a2b1d0e9f7c6a5b4d3e2f1a0b9c8d7e6f5a4b3c2     │
+│  Version          V6.0 (0x60)  →  V6.1 (0x61)                                          │
+│  Expected Sum16   0x4c4a                                                               │
+│  Scope            APROM only · LDROM & CONFIG0/1 are never modified                    │
+│  Warning          ! One-way — LDROM cannot read back APROM; archive current bin first  │
+│  Permissions      Requires udev access for 0416:3f00 (udev/72-msi-mpg272ux.rules)      │
+╰────────────────────────────────────────────────────────────────────────────────────────╯
   Type FLASH to confirm: FLASH
 
-╭─ NUC1261SE4AE · APROM Flash Complete ────────────────────╮
+╭─ NUC1261SE4AE · APROM Update Complete ───────────────────╮
+│  Model           MSI MPG 272URX QD-OLED                  │
 │  APROM Version   V6.1 (0x61)                             │
-│  APROM Sum16     0x0594  ✓ device sum matched            │
+│  Checksum        0x4c4a  ✓ matched                       │
 │  PDID            0x01205206  ✓ NUC1261SE4AE              │
-│  Scaler Bridge   ✓ 0x6E ACK                              │
+│  Scaler Bridge   ✓ 0x6E control ACK OK                   │
 ╰──────────────────────────────────────────────────────────╯
 ```
 
@@ -164,7 +173,7 @@ Backups refuse to overwrite existing files, and all HID bridge operations take a
 
 ### USB-C hub/PD (`hub flash`)
 
-- Confirms xHCI USB topology, VL817 chip identity, SPI flash JEDEC ID, and a valid live Copy B fallback before any erase.
+- Confirms USB hub topology, VL817 chip identity, SPI flash JEDEC ID, and a valid live Copy B fallback before any erase.
 - Requires a verified 256 KiB full-chip backup before erasing (auto-saved or reused via `--backup`).
 - Restricts all erases and writes to the primary PD slot (`0x20000–0x27FFF`); VL817 hub firmware and Copy B fallback are unaddressable, and chip-erase/soft-replug commands are not used.
 - Verifies erased sectors are blank, reads back every programmed chunk, and runs a full post-write comparison confirming primary PD matches and hub/fallback regions have zero byte differences.

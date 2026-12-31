@@ -109,6 +109,7 @@ fn demo_scaler(interactive: bool, fast: bool) {
     ui::card(
         "RTD2739 Scaler · A/B Update Complete",
         &[
+            ("Model", "MSI MPG 272URX QD-OLED".into()),
             ("Boot Switch", ui::badge_ok("confirmed (next target: bank 2, flag 0x01e304)")),
             ("Running FW", ui::badge_ok("FW.021 confirmed live")),
             ("Live EDID", ui::badge_ok("matches baseline")),
@@ -124,6 +125,7 @@ fn demo_hub(interactive: bool, fast: bool) {
         "FLASH",
         "Gated Operation · VL103R USB-C PD Flash",
         &[
+            ("Model", "MSI MPG 272URX QD-OLED".into()),
             ("Image", format!("{}  (32 KiB PD slice @0x20000 from 256 KiB image)", ui::bold("pd_0721.bin"))),
             ("Payload", format!("{}  ·  CRC 0x3211  {}", ui::accent("10.151.7.33"), ui::badge_ok("valid"))),
             ("SHA-256", "9a1c3f88d2e1b4076e95b7a0c12d84f019a2e8c7f3b5a60d1e2f3a4b5c6d7e8f".into()),
@@ -154,6 +156,8 @@ fn demo_hub(interactive: bool, fast: bool) {
     ui::card(
         "VL103R · USB-C PD Flash Complete",
         &[
+            ("Model", "MSI MPG 272URX QD-OLED".into()),
+            ("Topology", "1462:3fa4 on 2109:2817 Port 4  ·  VL817 USB3 peer OK".into()),
             ("Primary PD", format!("10.151.6.33  ->  {}", ui::accent("10.151.7.33"))),
             ("CRC-16/USB", format!("0x3211  {}", ui::badge_ok("verified byte-for-byte"))),
             ("VL817 Hub", ui::badge_ok("0x00000..0x1FFFF unchanged (0 byte diffs)")),
@@ -199,30 +203,34 @@ fn demo_mcu(interactive: bool, fast: bool) {
     confirm(
         interactive,
         "FLASH",
-        "Gated Operation · NUC1261SE4AE APROM Flash",
+        "Gated Operation · NUC1261 APROM Flash",
         &[
-            ("Image", format!("{}  (53,248 bytes)", ui::bold("MPG272URX_UART_ALED_M22_V6_1.bin"))),
+            ("Model", "MSI MPG 272URX QD-OLED".into()),
+            ("Image", format!("{}  (63,928 bytes)", ui::bold("MPG272URX_UART_ALED_M22_V6_1.bin"))),
             ("SHA-256", "7c4e91f0a8b3d25e1094c6f8a2b1d0e9f7c6a5b4d3e2f1a0b9c8d7e6f5a4b3c2".into()),
-            ("Sum16", "0x0594".into()),
-            ("Mode", "APROM-only (LDROM & CONFIG0/1 never modified)".into()),
-            ("Warning", "One-way flash — LDROM cannot read back APROM".into()),
+            ("Version", format!("V6.0 (0x60)  →  {}", ui::accent("V6.1 (0x61)"))),
+            ("Expected Sum16", "0x4c4a".into()),
+            ("Scope", "APROM only · LDROM & CONFIG0/1 are never modified".into()),
+            ("Warning", ui::badge_warn("One-way — LDROM cannot read back APROM; archive current bin first")),
+            ("Permissions", "Requires udev access for 0416:3f00 (udev/72-msi-mpg272ux.rules)".into()),
         ],
     );
 
-    let pb = ui::bytes_bar(53_248, "APROM flash");
-    for _ in 0..26 {
+    let pb = ui::bytes_bar(63_928, "APROM flash");
+    for _ in 0..32 {
         pb.inc(2048);
         pause(25, fast);
     }
     pb.finish_and_clear();
 
     ui::card(
-        "NUC1261SE4AE · APROM Flash Complete",
+        "NUC1261SE4AE · APROM Update Complete",
         &[
+            ("Model", "MSI MPG 272URX QD-OLED".into()),
             ("APROM Version", ui::accent("V6.1 (0x61)")),
-            ("APROM Sum16", format!("0x0594  {}", ui::badge_ok("device sum matched"))),
+            ("Checksum", format!("0x4c4a  {}", ui::badge_ok("matched"))),
             ("PDID", format!("0x01205206  {}", ui::badge_ok("NUC1261SE4AE"))),
-            ("Scaler Bridge", ui::badge_ok("0x6E ACK")),
+            ("Scaler Bridge", ui::badge_ok("0x6E control ACK OK")),
         ],
     );
 }
