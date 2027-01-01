@@ -645,7 +645,7 @@ pub fn info(use_isp: bool, serial_opt: Option<&str>) -> Result<()> {
     let exit_res = t.exit_isp_nonreset();
     let (sid, fid, sr, wp_109b, wp_223b, found_off, geom_ok, a, b, fa, fb, id_a, id_b) = res?;
     exit_res?;
-    let running = query_running_info(&mut hid)?;
+    let running = mon.running;
     sp.finish();
 
     let inactive = if start == a.start_bank && flag == a.flag_addr() {
