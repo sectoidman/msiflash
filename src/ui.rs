@@ -229,7 +229,9 @@ pub fn spinner(msg: &str) -> Spinner {
             .tick_strings(&["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏", "✓"]),
     );
     pb.set_message(msg.to_string());
-    pb.enable_steady_tick(Duration::from_millis(80));
+    if !cfg!(test) && io::stderr().is_terminal() {
+        pb.enable_steady_tick(Duration::from_millis(80));
+    }
     Spinner(pb)
 }
 

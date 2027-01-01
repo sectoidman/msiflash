@@ -1,6 +1,6 @@
 # Maintainer: Joseph Woodruff <sectoidman@a7m2.me>
 pkgname=msiflash
-pkgver=0.4.1
+pkgver=0.4.2
 pkgrel=1
 pkgdesc="Linux firmware tool for MSI MPG QD-OLED monitors (MPG 272URX and MPG 322URX)"
 arch=('x86_64')

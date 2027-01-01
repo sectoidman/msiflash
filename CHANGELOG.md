@@ -2,6 +2,15 @@
 
 All notable changes to `msiflash` are documented in this file.
 
+## [0.4.2] - 2026-12-31
+
+### Changed
+- Refactored tests out of application source files.
+- Wrote state machine fault injection testing to try and catch race conditions in the future.
+
+### Fixed
+- Fixed `Tunnel::isp_enter()` so a timeout/NACK on the status readback after `0x6F=0x81` ACKed runs `exit_isp_nonreset()` instead of stranding the scaler in ISP (caught by new stateful fault-injection tests across scaler, MCU, and hub sessions).
+
 ## [0.4.1] - 2026-12-31
 
 ### Changed
