@@ -2,6 +2,14 @@
 
 All notable changes to `msiflash` are documented in this file.
 
+## [0.4.1] - 2026-12-31
+
+### Changed
+- Added a danger card with appropriate scariness for mid-flash interrupt confirmation, updated `examples/ui_preview.rs` (runs for longer + simulated mid-flash interrupt prompt), and refreshed package descriptions and CLI help text.
+
+### Fixed
+- Handled `SIGINT`/`SIGTERM` (Ctrl-C) gracefully: short critical operations (`info`, `hub flash`, `mcu` LDROM/flash, and scaler `0x6E`/`0x6A` port switches) are uninterruptible, long read-only scaler operations (`backup`, `verify --full`) exit ISP cleanly at the next 4 KiB read, and `scaler flash` pauses between banks (takes up to ~20–25 seconds) to warn and ask for confirmation before leaving the inactive slot in a corrupted state.
+
 ## [0.4.0] - 2026-12-30
 
 ### Added

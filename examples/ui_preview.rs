@@ -11,7 +11,8 @@ use msiflash::ui;
 
 fn pause(ms: u64, fast: bool) {
     if !fast {
-        sleep(Duration::from_millis(ms));
+        // 3x scale keeps full `make preview` around ~24 s so spinners/bars are easy to inspect.
+        sleep(Duration::from_millis(ms * 3));
     }
 }
 
@@ -95,7 +96,57 @@ fn demo_scaler(interactive: bool, fast: bool) {
     ui::step("Target Slot B (banks 58..113, flag 0x01f304)  ·  saved SR fc/00/20");
 
     let pb = ui::steps_bar(56, "Scaler A/B");
-    for bank in (58..=113).rev() {
+    for (done, bank) in (58..=113).rev().enumerate() {
+        if done == 20 {
+            pb.suspend(|| {
+                use std::io::{self, Write};
+                ui::warn("WARNING ! interrupt received during flash — pausing after current bank to confirm abort…");
+                ui::danger_card(
+                    "FLASH INTERRUPTED IN PROGRESS",
+                    &[
+                        (
+                            "State",
+                            ui::badge_err(
+                                "Slot B is partially written (20/56 banks) — will be left CORRUPTED / unbootable",
+                            ),
+                        ),
+                        (
+                            "Safe Side",
+                            "Active Slot A & Bank 0 are untouched; boot flag has NOT been written".into(),
+                        ),
+                        (
+                            "If Aborted",
+                            "Flash write-protection (SR/#WP) will be restored and ISP exited cleanly".into(),
+                        ),
+                    ],
+                );
+                if interactive {
+                    eprint!(
+                        "  {} ",
+                        ui::bold("REALLY abort flash and leave Slot B corrupted? [y/N]:")
+                    );
+                    let _ = io::stderr().flush();
+                    let mut line = String::new();
+                    let _ = io::stdin().read_line(&mut line);
+                    if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                        let sp_res = ui::spinner("Re-protecting flash SR1/SR2/SR3 & restoring #WP…");
+                        pause(400, fast);
+                        sp_res.finish();
+                        ui::error("scaler flash aborted by user — Slot B incomplete, SR/#WP restored and ISP exited cleanly");
+                        std::process::exit(130);
+                    }
+                } else {
+                    eprint!(
+                        "  {} ",
+                        ui::bold("REALLY abort flash and leave Slot B corrupted? [y/N]:")
+                    );
+                    let _ = io::stderr().flush();
+                    pause(900, fast);
+                    eprintln!("n");
+                }
+                ui::step("Resuming scaler flash…");
+            });
+        }
         pb.set_message(format!("bank {bank:>3} · verified ✓"));
         pause(25, fast);
         pb.inc(1);

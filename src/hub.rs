@@ -762,6 +762,7 @@ pub fn backup(out: Option<&Path>, serial_opt: Option<&str>) -> Result<()> {
 pub fn info(serial_opt: Option<&str>) -> Result<()> {
     let _lock = hidraw::session_lock()?;
     let mon = models::select_monitor(serial_opt)?;
+    let _sig = util::defer_interrupts(util::InterruptMode::Lockout);
     let sp = ui::spinner("Reading VL817 registers, headers & VL103R PD slots…");
     let (hub, port, link) = Hub::open_for(&mon)?;
     let id_e = hub.reg_read(0xF88E)?;
@@ -1043,6 +1044,7 @@ pub fn flash_pd(
     if take_backup {
         backup_with_hub(&hub, mon.profile, port, link, &backup_path)?;
     }
+    let _sig = util::defer_interrupts(util::InterruptMode::Lockout);
     let out = match flash_pd_session(&hub, &payload, &PdWriteAuth(())) {
         Ok(v) => v,
         Err(e) => {

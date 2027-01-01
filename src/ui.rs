@@ -8,11 +8,18 @@ use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
 use std::io::{self, IsTerminal, Write};
 use std::time::Duration;
 
+#[derive(Clone, Copy)]
+enum CardStyle {
+    Info,
+    Warn,
+    Danger,
+}
+
 fn render_card(
     mut out: impl Write,
     title: &str,
     rows: &[(&str, String)],
-    accent_warn: bool,
+    kind: CardStyle,
 ) -> io::Result<()> {
     let label_w = rows
         .iter()
@@ -20,72 +27,84 @@ fn render_card(
         .max()
         .unwrap_or(0)
         .max(10);
-    let title_text = format!(" {title} ");
+    let styled_title = match kind {
+        CardStyle::Info => style(format!(" {title} ")).cyan().bold().to_string(),
+        CardStyle::Warn => style(format!(" {title} ")).yellow().bold().to_string(),
+        CardStyle::Danger => format!(
+            " {} {} ",
+            style(" ! WARNING ! ").white().on_red().bold().blink(),
+            style(title).red().bold()
+        ),
+    };
+    let title_w = measure_text_width(&styled_title);
     let content_w = rows
         .iter()
         .map(|(_, v)| 2 + label_w + 3 + measure_text_width(v) + 2)
         .max()
         .unwrap_or(40)
-        .max(measure_text_width(&title_text) + 4)
+        .max(title_w + 4)
         .max(58);
 
-    let paint = |s: &str| {
-        if accent_warn {
-            style(s).yellow().to_string()
-        } else {
-            style(s).cyan().to_string()
-        }
+    let (tl, h, tr, v, bl, br) = match kind {
+        CardStyle::Danger => ("╔═", "═", "╗", "║", "╚", "╝"),
+        _ => ("╭─", "─", "╮", "│", "╰", "╯"),
+    };
+    let paint = |s: &str| match kind {
+        CardStyle::Info => style(s).cyan().to_string(),
+        CardStyle::Warn => style(s).yellow().to_string(),
+        CardStyle::Danger => style(s).red().bold().to_string(),
     };
 
-    let fill = content_w.saturating_sub(measure_text_width(&title_text) + 1);
-    let styled_title = if accent_warn {
-        style(&title_text).yellow().bold().to_string()
-    } else {
-        style(&title_text).cyan().bold().to_string()
-    };
+    let fill = content_w.saturating_sub(title_w + 1);
 
     writeln!(out)?;
     writeln!(
         out,
         "{}{}{}{}",
-        paint("╭─"),
+        paint(tl),
         styled_title,
-        paint(&"─".repeat(fill)),
-        paint("╮")
+        paint(&h.repeat(fill)),
+        paint(tr)
     )?;
-    for (k, v) in rows {
+    for (k, val) in rows {
         let k_pad = label_w.saturating_sub(measure_text_width(k));
-        let line_w = 2 + label_w + 3 + measure_text_width(v);
+        let line_w = 2 + label_w + 3 + measure_text_width(val);
         let r_pad = content_w.saturating_sub(line_w);
         writeln!(
             out,
             "{}  {}{}   {}{}{}",
-            paint("│"),
+            paint(v),
             style(k).dim(),
             " ".repeat(k_pad),
-            v,
+            val,
             " ".repeat(r_pad),
-            paint("│")
+            paint(v)
         )?;
     }
     writeln!(
         out,
         "{}{}{}",
-        paint("╰"),
-        paint(&"─".repeat(content_w)),
-        paint("╯")
+        paint(bl),
+        paint(&h.repeat(content_w)),
+        paint(br)
     )?;
     Ok(())
 }
 
 /// Print a rounded key-value summary card to stdout.
 pub fn card(title: &str, rows: &[(&str, String)]) {
-    let _ = render_card(io::stdout().lock(), title, rows, false);
+    let _ = render_card(io::stdout().lock(), title, rows, CardStyle::Info);
 }
 
 /// Print a warning/gated-operation card to stderr.
 pub fn warn_card(title: &str, rows: &[(&str, String)]) {
-    let _ = render_card(io::stderr().lock(), title, rows, true);
+    let _ = render_card(io::stderr().lock(), title, rows, CardStyle::Warn);
+}
+
+/// Print a high-severity double-bordered red danger card with a blinking
+/// `! WARNING !` banner to stderr (e.g. mid-flash interrupt confirmation).
+pub fn danger_card(title: &str, rows: &[(&str, String)]) {
+    let _ = render_card(io::stderr().lock(), title, rows, CardStyle::Danger);
 }
 
 pub fn step(msg: &str) {
@@ -244,20 +263,25 @@ mod tests {
 
     #[test]
     fn card_borders_align_with_ansi_styles() {
-        let mut buf = Vec::new();
         let rows = [
             ("Scaler ID", format!("{} {}", accent("d4/12"), dim("(RTD2739)"))),
             ("Status", badge_ok("verified")),
         ];
-        render_card(&mut buf, "Test Card", &rows, false).unwrap();
-        let text = String::from_utf8(buf).unwrap();
-        let widths: Vec<usize> = text
-            .lines()
-            .filter(|l| !l.is_empty())
-            .map(measure_text_width)
-            .collect();
-        assert!(widths.len() == 4);
-        assert!(widths.iter().all(|&w| w == widths[0]), "misaligned box widths: {widths:?}");
+        for kind in [CardStyle::Info, CardStyle::Warn, CardStyle::Danger] {
+            let mut buf = Vec::new();
+            render_card(&mut buf, "Test Card", &rows, kind).unwrap();
+            let text = String::from_utf8(buf).unwrap();
+            let widths: Vec<usize> = text
+                .lines()
+                .filter(|l| !l.is_empty())
+                .map(measure_text_width)
+                .collect();
+            assert_eq!(widths.len(), 4);
+            assert!(
+                widths.iter().all(|&w| w == widths[0]),
+                "misaligned box widths: {widths:?}"
+            );
+        }
     }
 
     #[test]

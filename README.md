@@ -161,7 +161,7 @@ $ msiflash mcu flash MPG272URX_UART_ALED_M22_V6_1.bin
 
 ## Safety guarantees
 
-Backups refuse to overwrite existing files, and all HID bridge operations take an advisory `flock` so only one session drives the monitor. Exact register maps, address tables, and test vectors live in `docs/`.
+Backups refuse to overwrite existing files, and all HID bridge operations take an advisory `flock` so only one session drives the monitor. Critical hardware sections lock out `SIGINT`/`SIGTERM` (Ctrl-C) so short operations (`info`, `hub flash`, `mcu` LDROM/flash, and scaler `0x6E`/`0x6A` port switches) always finish cleanly rather than stranding the monitor in ISP, LDROM, or debug mode; long read-only scaler operations (`backup`, `verify --full`) exit ISP cleanly on interrupt, and `scaler flash` pauses between banks to warn and ask for confirmation before restoring write-protection and aborting. Exact register maps, address tables, and test vectors live in `docs/`.
 
 ### Scaler (`scaler flash`)
 

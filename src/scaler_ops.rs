@@ -77,8 +77,10 @@ fn backup_full_with_hid(
     }
     let mut t = Tunnel::new(hid);
 
+    let _sig = util::defer_interrupts(util::InterruptMode::Read);
     let sp = ui::spinner("Querying active slot, entering ISP & verifying scaler / GD25Q64C / byte-0 overlap…");
     let live_ca = t.dual_slot_query().ok();
+    util::check_cancelled()?;
     let legacy_raw = t.legacy_control_setup()?;
     t.isp_enter()?;
     let setup = (|| -> io::Result<((u8, u8), [u8; 8])> {
@@ -102,6 +104,7 @@ fn backup_full_with_hid(
     let pb = ui::bytes_bar(FLASH_SIZE as u64, "Scaler 8 MiB");
     let read_result = (|| -> io::Result<()> {
         for off in (0..FLASH_SIZE).step_by(4096) {
+            util::check_cancelled()?;
             let d = t.read_range(off, 4096)?;
             dump.extend_from_slice(&d);
             pb.inc(4096);
@@ -110,8 +113,10 @@ fn backup_full_with_hid(
     })();
     pb.finish_and_clear();
     if let Err(e) = read_result {
-        let _ = t.exit_isp_nonreset();
-        if !dump.is_empty() {
+        if let Err(exit_err) = t.exit_isp_nonreset() {
+            ui::warn(&format!("ISP exit failed ({exit_err}) — power-cycle the monitor"));
+        }
+        if e.kind() != io::ErrorKind::Interrupted && !dump.is_empty() {
             let partial = util::append_ext(out, ".partial");
             let _ = util::write_new(&partial, &dump);
             ui::warn(&format!("partial dump preserved at {}", partial.display()));
@@ -283,8 +288,10 @@ fn backup_slot_with_hid(
     }
     let mut t = Tunnel::new(hid);
 
+    let _sig = util::defer_interrupts(util::InterruptMode::Read);
     let sp = ui::spinner("Querying active slot, entering ISP & verifying scaler / GD25Q64C…");
     let (ca_start, _ca_size, ca_flag) = t.dual_slot_query()?;
+    util::check_cancelled()?;
     t.isp_enter()?;
     let setup = (|| -> io::Result<_> {
         let sid = t.identify_scaler()?;
@@ -321,6 +328,7 @@ fn backup_slot_with_hid(
     let pb = ui::bytes_bar(slot_len as u64, &format!("Slot {active_name} 3.5 MiB"));
     let read_result = (|| -> io::Result<()> {
         for off in (0..slot_len).step_by(4096) {
+            util::check_cancelled()?;
             let d = t.read_range(slot_base + off, 4096)?;
             dump.extend_from_slice(&d);
             pb.inc(4096);
@@ -329,8 +337,10 @@ fn backup_slot_with_hid(
     })();
     pb.finish_and_clear();
     if let Err(e) = read_result {
-        let _ = t.exit_isp_nonreset();
-        if !dump.is_empty() {
+        if let Err(exit_err) = t.exit_isp_nonreset() {
+            ui::warn(&format!("ISP exit failed ({exit_err}) — power-cycle the monitor"));
+        }
+        if e.kind() != io::ErrorKind::Interrupted && !dump.is_empty() {
             let partial = util::append_ext(out, ".partial");
             let _ = util::write_new(&partial, &dump);
             ui::warn(&format!("partial dump preserved at {}", partial.display()));
@@ -529,6 +539,7 @@ fn fmt_slot_ver(id: &Option<SlotIdentity>) -> String {
 pub fn info(use_isp: bool, serial_opt: Option<&str>) -> Result<()> {
     let _lock = hidraw::session_lock()?;
     let mon = models::select_monitor(serial_opt)?;
+    let _sig = util::defer_interrupts(util::InterruptMode::Lockout);
     let mut hid = Hidraw::open(&mon.hidraw)?;
     let serial = match mon.serial {
         Some(s) => Some(s),
@@ -580,6 +591,7 @@ pub fn info(use_isp: bool, serial_opt: Option<&str>) -> Result<()> {
         return Ok(());
     }
 
+    util::check_cancelled()?;
     let mut t = Tunnel::new(&mut hid);
     t.isp_enter()?;
     let res = (|| -> io::Result<_> {
@@ -1159,10 +1171,17 @@ pub(crate) fn verify_session(
     let sp = ui::spinner("Entering ISP & identifying scaler / GD25Q64C…");
     // Only need live CA when verifying a 56-bank image without explicit --slot.
     let live_ca = if is_slot_img && slot.is_none() {
-        Some(t.dual_slot_query()?)
+        let ca = t.dual_slot_query()?;
+        util::check_cancelled()?;
+        Some(ca)
     } else {
         None
     };
+    let _sig = util::defer_interrupts(if full {
+        util::InterruptMode::Read
+    } else {
+        util::InterruptMode::Lockout
+    });
     t.isp_enter()?;
     let run = (|| -> io::Result<VerifyReport> {
         t.identify_scaler()?;
@@ -1271,6 +1290,7 @@ pub(crate) fn verify_session(
                 let exp_bank = &expected_slice[i * BANK_SIZE as usize..(i + 1) * BANK_SIZE as usize];
                 let mut bank_bad = false;
                 for off in (0..BANK_SIZE).step_by(4096) {
+                    util::check_cancelled()?;
                     let rb = t.read_range(base + off, 4096)?;
                     let exp = &exp_bank[off as usize..off as usize + 4096];
                     if rb != exp {
@@ -1658,6 +1678,7 @@ pub(crate) fn flash_session(
     image: &[u8],
     existing_slots: Option<(&SlotRecord, &SlotRecord)>,
 ) -> io::Result<SlotRecord> {
+    let _sig = util::defer_interrupts(util::InterruptMode::ScalerFlash);
     let mut t = Tunnel::new(io);
     let sp = ui::spinner("Querying dual-slot status & verifying target identity…");
     let (start, size, flag_addr) = t.dual_slot_query()?;
@@ -1725,12 +1746,14 @@ pub(crate) fn flash_session(
 
     // Unprotect + flash body run under mandatory SR/#WP restore on both paths.
     let body = (|| -> io::Result<()> {
+        util::check_cancelled()?;
         t.sr_unprotect(&auth, sr.2)?;
-        flash_body(&mut t, &auth, image, &inactive, flag_addr)
+        flash_body(&mut t, &auth, image, &inactive, slot_name, flag_addr)
     })();
 
     // Restore hardware protection on BOTH success and error paths (§11.1.8).
     // Attempt both independently so an SR error still drives #WP low.
+    let _cleanup_lock = util::defer_interrupts(util::InterruptMode::Lockout);
     let sp_res = ui::spinner("Re-protecting flash SR1/SR2/SR3 & restoring #WP…");
     let r_sr = t.sr_reprotect(&auth, sr);
     let r_wp = t.wp_restore(&auth, wp);
@@ -1750,11 +1773,70 @@ pub(crate) fn flash_session(
     Ok(active)
 }
 
+fn confirm_flash_abort(slot_name: &str, banks_done: u64, total_banks: u64) -> io::Result<()> {
+    use std::io::{IsTerminal, Write};
+    if !util::take_cancelled() {
+        return Ok(());
+    }
+    if cfg!(test) || !io::stdin().is_terminal() {
+        util::mark_cancelled();
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "scaler flash aborted by signal — SR/#WP restored and ISP exited cleanly",
+        ));
+    }
+    let active_name = if slot_name == "A" { "B" } else { "A" };
+    let state = if banks_done < total_banks {
+        ui::badge_err(&format!(
+            "Slot {slot_name} is partially written ({banks_done}/{total_banks} banks) — will be left CORRUPTED / unbootable"
+        ))
+    } else {
+        ui::badge_warn(&format!(
+            "All {total_banks}/{total_banks} banks are written & verified — only the 5-byte boot flag remains"
+        ))
+    };
+    ui::danger_card(
+        "FLASH INTERRUPTED IN PROGRESS",
+        &[
+            ("State", state),
+            (
+                "Safe Side",
+                format!("Active Slot {active_name} & Bank 0 are untouched; boot flag has NOT been written"),
+            ),
+            (
+                "If Aborted",
+                "Flash write-protection (SR/#WP) will be restored and ISP exited cleanly".into(),
+            ),
+        ],
+    );
+    eprint!(
+        "  {} ",
+        ui::bold(format!(
+            "REALLY abort flash and leave Slot {slot_name} corrupted? [y/N]:"
+        ))
+    );
+    let _ = io::stderr().flush();
+    let mut line = String::new();
+    let _ = io::stdin().read_line(&mut line);
+    if matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+        util::mark_cancelled();
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("scaler flash aborted by user — Slot {slot_name} incomplete, SR/#WP restored and ISP exited cleanly"),
+        ))
+    } else {
+        let _ = util::take_cancelled();
+        ui::step("Resuming scaler flash…");
+        Ok(())
+    }
+}
+
 fn flash_body(
     t: &mut Tunnel,
     auth: &WriteAuth,
     image: &[u8],
     inactive: &SlotRecord,
+    slot_name: &str,
     flag_addr: u32,
 ) -> io::Result<()> {
     let slot_range = inactive.addr_range();
@@ -1804,7 +1886,8 @@ fn flash_body(
     let total_banks = (inactive.end_bank - inactive.start_bank + 1) as u64;
     let pb = ui::steps_bar(total_banks, "Scaler A/B");
     let loop_res = (|| -> io::Result<()> {
-        for bank in (inactive.start_bank..=inactive.end_bank).rev() {
+        for (done, bank) in (inactive.start_bank..=inactive.end_bank).rev().enumerate() {
+            pb.suspend(|| confirm_flash_abort(slot_name, done as u64, total_banks))?;
             let src = (bank - inactive.start_bank) as usize;
             let img = &image[src * BANK_SIZE as usize..(src + 1) * BANK_SIZE as usize];
             let addr = bank as u32 * BANK_SIZE;
@@ -1863,6 +1946,7 @@ fn flash_body(
     loop_res?;
 
     // Step 7: commit only after every bank passed CRC and byte verification.
+    confirm_flash_abort(slot_name, total_banks, total_banks)?;
     let sp = ui::spinner(&format!("Committing 5-byte slot flag at {flag_addr:#08x}…"));
     t.commit_flag(auth, flag_addr)?;
     sp.finish();
@@ -2315,5 +2399,72 @@ mod tests {
         assert_eq!(got_none, None);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verify_and_flash_sessions_exit_isp_cleanly_when_cancelled() {
+        let mut image = vec![0xFFu8; 56 * BANK_SIZE as usize];
+        let hdr = b"021\xff\x02\xffMPG272UX OLED\xffSDC QMC265AA01-D01\xff\xaf\xff";
+        image[0x00F800..0x00F800 + hdr.len()].copy_from_slice(hdr);
+        let mut table = util::parse_hex("01 00 04 e3 05 00 02 00 39 00 0e 00 0e 00 00 e0 09 e3 ff ff").unwrap();
+        table.extend(util::parse_hex("01 00 04 f3 05 00 3a 00 71 00 0f 00 0f 00 00 f0 09 f3 ff ff").unwrap());
+
+        // 1a) verify_session cancelled during dual_slot_query -> completes 0x6A->0x6E restore and aborts BEFORE entering ISP.
+        let m0 = MockHid::new();
+        m0.ack(0x6E);
+        m0.ack(0x6A);
+        m0.read_resp(0x6B, &[0x00]);
+        m0.ack(0x6A); m0.ack(0x6A); m0.read_resp(0x6B, &[0xCA, 0x00]);
+        m0.ack(0x6A); m0.ack(0x6A); m0.read_resp(0x6B, &[0xCA, 0x3A, 0x00, 0x38, 0x00]);
+        m0.ack(0x6A); m0.ack(0x6A); m0.read_resp(0x6B, &[0xCA, 0x00, 0x01, 0xF3, 0x04]);
+        m0.ack(0x6A); // control_restore 71 01
+        m0.ack(0x6E); // control_restore 23
+        m0.read_resp(0x6F, &[0x01]);
+        let mut io0 = m0.clone();
+        util::set_test_cancelled(true);
+        let res0 = verify_session(&mut io0, &image, None, true);
+        util::set_test_cancelled(false);
+        assert_eq!(res0.err().unwrap().kind(), io::ErrorKind::Interrupted);
+        assert!(m0.writes().iter().any(|w| w[3] == 0x6A && w[8] == 0x71 && w[9] == 0x01));
+        assert!(!m0.writes().iter().any(|w| w[3] == 0x94 && w[8] == 0x6F));
+
+        // 1b) verify_session (--full, explicit slot) cancelled inside 4 KiB read loop -> runs exit_isp_nonreset.
+        let m = MockHid::new();
+        script_verify_isp_entry(&m, false);
+        m.script_read_range(&table);
+        m.script_read_range(&image[0x00F800..0x00F800 + SLOT_IDENTITY_LEN]);
+        script_exit_isp_nonreset(&m);
+
+        let mut io = m.clone();
+        util::set_test_cancelled(true);
+        let res = verify_session(&mut io, &image, Some(SlotChoice::A), true);
+        util::set_test_cancelled(false);
+        assert_eq!(res.err().unwrap().kind(), io::ErrorKind::Interrupted);
+        assert!(
+            m.writes()
+                .iter()
+                .any(|w| w[3] == 0x94 && w[4] == 2 && w[8] == 0x6F && (w[9] & 0x80) == 0),
+            "verify_session must issue exit_isp_nonreset on Ctrl-C"
+        );
+
+        // 2) flash_session: cancel before sr_unprotect -> must restore SR/#WP and exit ISP cleanly.
+        let (a, b) = slots();
+        let m2 = MockHid::new();
+        script_prep(&m2);
+        script_restore(&m2, false);
+        script_exit_isp_nonreset(&m2);
+
+        let mut io2 = m2.clone();
+        util::set_test_cancelled(true);
+        let res2 = flash_session(&mut io2, &image, Some((&a, &b)));
+        util::set_test_cancelled(false);
+        let err2 = res2.expect_err("cancelled flash must abort");
+        assert_eq!(err2.kind(), io::ErrorKind::Interrupted);
+        assert!(
+            m2.writes()
+                .iter()
+                .any(|w| w[3] == 0x94 && w[4] == 2 && w[8] == 0x6F && (w[9] & 0x80) == 0),
+            "flash_session must restore protection and issue exit_isp_nonreset on Ctrl-C"
+        );
     }
 }

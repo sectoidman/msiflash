@@ -915,7 +915,10 @@ impl<'a> Tunnel<'a> {
 
     /// Full dual-slot query; returns (start_bank, fw_code_size, user_flag_addr)
     /// of the *inactive* slot as reported by the bootloader.
+    /// Locks out interrupts across the 0x6E -> 0x6A -> 0x6E port switch so the
+    /// monitor is never left stranded on debug slave 0x6A.
     pub fn dual_slot_query(&mut self) -> io::Result<(u16, u8, u32)> {
+        let _sig = crate::util::defer_interrupts(crate::util::InterruptMode::Lockout);
         self.control_wake()?;
         let res = (|| -> io::Result<(u16, u8, u32)> {
             let r = self.ca_query(0x01, 2)?;

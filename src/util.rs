@@ -5,7 +5,157 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+static GUARD_DEPTH: AtomicUsize = AtomicUsize::new(0);
+static INTERRUPT_MODE: AtomicU8 = AtomicU8::new(0);
+
+/// How `SIGINT`/`SIGTERM` behaves while an `InterruptGuard` is held.
+/// Signals are never allowed to force-kill mid-session; every hardware op
+/// finishes or reaches a clean recovery point (`exit_isp_nonreset`, `SR`/`#WP`
+/// restore, `CMD_RUN_APROM`).
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum InterruptMode {
+    /// Short critical op (~1–5 s): ignore Ctrl-C until the op finishes cleanly.
+    Lockout = 0,
+    /// Multi-minute read-only op: cancel at the next 4 KiB read and exit ISP cleanly.
+    Read = 1,
+    /// Multi-minute scaler flash: pause between banks to confirm abort before restoring SR/#WP.
+    ScalerFlash = 2,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_CANCELLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(not(test))]
+extern "C" fn on_signal(_sig: libc::c_int) {
+    let first = !CANCELLED.swap(true, Ordering::SeqCst);
+    let msg: &[u8] = match INTERRUPT_MODE.load(Ordering::Relaxed) {
+        1 => {
+            if first {
+                b"\n  ! interrupt received \xe2\x80\x94 finishing current read and exiting ISP cleanly, please wait\xe2\x80\xa6\n"
+            } else {
+                b"\n  ! still exiting ISP cleanly \xe2\x80\x94 please wait\xe2\x80\xa6\n"
+            }
+        }
+        2 => {
+            if first {
+                b"\n  ! WARNING ! interrupt received during flash \xe2\x80\x94 pausing after current bank to confirm abort\xe2\x80\xa6\n"
+            } else {
+                b"\n  ! WARNING ! finishing current bank before prompting \xe2\x80\x94 please wait\xe2\x80\xa6\n"
+            }
+        }
+        _ => b"\n  ! interrupt deferred \xe2\x80\x94 finishing critical hardware operation, please wait\xe2\x80\xa6\n",
+    };
+    unsafe {
+        let _ = libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
+    }
+}
+
+/// RAII guard that catches `SIGINT`/`SIGTERM` for the duration of a hardware
+/// session so cleanup (`exit_isp_nonreset`, `SR`/`#WP` restore, `CMD_RUN_APROM`)
+/// always runs instead of leaving the monitor halted or wedged.
+pub struct InterruptGuard {
+    prev_mode: u8,
+    #[cfg(not(test))]
+    installed: bool,
+    #[cfg(not(test))]
+    prev_int: libc::sigaction,
+    #[cfg(not(test))]
+    prev_term: libc::sigaction,
+}
+
+pub fn defer_interrupts(mode: InterruptMode) -> InterruptGuard {
+    let prev_mode = INTERRUPT_MODE.swap(mode as u8, Ordering::SeqCst);
+    #[cfg(test)]
+    {
+        GUARD_DEPTH.fetch_add(1, Ordering::SeqCst);
+        InterruptGuard { prev_mode }
+    }
+    #[cfg(not(test))]
+    {
+        let mut prev_int: libc::sigaction = unsafe { std::mem::zeroed() };
+        let mut prev_term: libc::sigaction = unsafe { std::mem::zeroed() };
+        let installed = GUARD_DEPTH.fetch_add(1, Ordering::SeqCst) == 0;
+        if installed {
+            unsafe {
+                let mut act: libc::sigaction = std::mem::zeroed();
+                libc::sigemptyset(&mut act.sa_mask);
+                act.sa_sigaction = on_signal as *const () as usize;
+                act.sa_flags = libc::SA_RESTART;
+                libc::sigaction(libc::SIGINT, &act, &mut prev_int);
+                libc::sigaction(libc::SIGTERM, &act, &mut prev_term);
+            }
+        }
+        InterruptGuard {
+            prev_mode,
+            installed,
+            prev_int,
+            prev_term,
+        }
+    }
+}
+
+impl Drop for InterruptGuard {
+    fn drop(&mut self) {
+        INTERRUPT_MODE.store(self.prev_mode, Ordering::SeqCst);
+        GUARD_DEPTH.fetch_sub(1, Ordering::SeqCst);
+        #[cfg(not(test))]
+        if self.installed {
+            unsafe {
+                libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
+                libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
+pub fn is_cancelled() -> bool {
+    #[cfg(test)]
+    if TEST_CANCELLED.with(|c| c.get()) {
+        return true;
+    }
+    CANCELLED.load(Ordering::Relaxed)
+}
+
+/// Atomically consume a pending interrupt flag (used by `scaler flash` to pause
+/// and prompt the user, allowing the flash to resume cleanly if they decline).
+pub fn take_cancelled() -> bool {
+    #[cfg(test)]
+    if TEST_CANCELLED.with(|c| c.replace(false)) {
+        return true;
+    }
+    CANCELLED.swap(false, Ordering::SeqCst)
+}
+
+/// Re-mark cancellation after the user confirms an abort so `main()` exits 130.
+pub fn mark_cancelled() {
+    #[cfg(test)]
+    TEST_CANCELLED.with(|c| c.set(true));
+    #[cfg(not(test))]
+    CANCELLED.store(true, Ordering::SeqCst);
+}
+
+pub fn check_cancelled() -> io::Result<()> {
+    if is_cancelled() {
+        Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "cancelled by user (Ctrl-C) — exited cleanly",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_cancelled(v: bool) {
+    TEST_CANCELLED.with(|c| c.set(v));
+}
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
